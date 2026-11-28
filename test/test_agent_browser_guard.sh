@@ -73,5 +73,9 @@ agent-browser --session "$s3" --cdp $port get cdp-url 2>&1 | grep -q ":$port/" &
 agent-browser --session "$s3" close >/dev/null 2>&1; sleep 1
 [ "$(local_chromes)" = "$base" ] && ok "local Chrome of the replaced daemon is gone" || ko "replaced daemon's local Chrome still running"
 
+# close --all would end every other todo's session too.
+out=$(agent-browser close --all 2>&1); rc=$?
+[ $rc -eq 2 ] && echo "$out" | grep -q 'every todo' && ok "close --all refused" || ko "close --all ran: rc=$rc $out"
+
 echo "$pass passed, $fail failed"
 [ $fail -eq 0 ]

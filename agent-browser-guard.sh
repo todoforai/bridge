@@ -236,7 +236,9 @@ case $cmd in
     fi
     whoami_; exit;;
   close|quit|exit)
-    [ -n "$other$all" ] && exec "$real" "$@" 9>&-
+    # --all ends every session on this machine: other todos driving the same real browser.
+    [ -n "$all" ] && die "close --all would end every todo's browser session on this machine; \`agent-browser close\` ends yours"
+    [ -n "$other" ] && exec "$real" "$@" 9>&-
     [ -n "$flag_cdp" ] && retarget "$flag_cdp"
     run "$@" && rm -f "$pin" "$via_f"
     exit;;
