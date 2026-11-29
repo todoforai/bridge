@@ -34,9 +34,9 @@ extern const char *const BRIDGE_CLI_NAMES[];   // NULL-terminated
 int  bridge_cli_builtin(const char *name);
 int  cmd_cli(const char *name, int argc, char **argv);
 #ifndef _WIN32
-// (Re)point ~/.todoforai/tools/bin/<name> at this binary. Idempotent, best
+// (Re)point ~/.todoforai/<subdir>/<name> at this binary. Idempotent, best
 // effort. replace_foreign=0 leaves a file or non-bridge link there alone.
-void bridge_link_tool(const char *self, const char *name, int replace_foreign);
+void bridge_link_tool(const char *self, const char *subdir, const char *name, int replace_foreign);
 #endif
 void print_help(void);
 

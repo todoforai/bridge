@@ -4988,11 +4988,16 @@ int bridge_main(int argc, char **argv) {
     fprintf(stderr, "Connecting to %s:%u (device: %.8s…, bridge %s) ...\n",
             host, (unsigned)port, saved_creds.device_id, BRIDGE_VERSION);
 #ifndef _WIN32
-    bridge_link_tool(bridge_jobs_self_path(), "tfa-cat", 1);   // on PATH for every RUN
-    bridge_link_tool(bridge_jobs_self_path(), "tfa-skill", 1);
-    bridge_link_tool(bridge_jobs_self_path(), "adb", 0);       // phones by name; else the real adb
-    // Built in unless the machine has its own (the npm package, earlier on PATH, wins anyway).
-    for (int i = 0; BRIDGE_CLI_NAMES[i]; i++) bridge_link_tool(bridge_jobs_self_path(), BRIDGE_CLI_NAMES[i], 0);
+    bridge_link_tool(bridge_jobs_self_path(), "tools/bin", "tfa-cat", 1);   // on PATH for every RUN
+    bridge_link_tool(bridge_jobs_self_path(), "tools/bin", "tfa-skill", 1);
+    bridge_link_tool(bridge_jobs_self_path(), "tools/bin", "adb", 0);       // phones by name; else the real adb
+    // Built-in tfa-* CLIs run the deployed backend's code, so they are always current:
+    // agent shells get them from bin/shims (first on their PATH), ahead of any stale
+    // npm package; tools/bin keeps them on a plain PATH unless the machine has its own.
+    for (int i = 0; BRIDGE_CLI_NAMES[i]; i++) {
+        bridge_link_tool(bridge_jobs_self_path(), "bin/shims", BRIDGE_CLI_NAMES[i], 1);
+        bridge_link_tool(bridge_jobs_self_path(), "tools/bin", BRIDGE_CLI_NAMES[i], 0);
+    }
 #endif
     bridge_policy_load();
     bg_task_reap_old();   // also creates ~/.todoforai/tasks before the jail grants it
