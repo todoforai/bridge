@@ -1315,9 +1315,10 @@ void bridge_link_tool(const char *self, const char *subdir, const char *name, in
     snprintf(link, sizeof link, "%s/%s", dir, name);
     ssize_t cn = readlink(link, cur, sizeof cur - 1);
     if (cn > 0) { cur[cn] = '\0'; if (strcmp(cur, self) == 0) return; }
-    // Replace only our own link (a bridge binary) or nothing — never a real
-    // tool someone put here (e.g. platform-tools' adb).
-    if (!replace_foreign && (cn > 0 ? !strstr(cur, "bridge") : access(link, F_OK) == 0)) return;
+    // Replace only our own link (a bridge binary), a dangling link (e.g. an
+    // uninstalled npm package's) or nothing — never a real tool someone put
+    // here (e.g. platform-tools' adb). access() follows the link.
+    if (!replace_foreign && access(link, F_OK) == 0 && !(cn > 0 && strstr(cur, "bridge"))) return;
     // mkdir -p below $HOME: every component of .todoforai/<subdir>.
     for (char *q = dir + strlen(home) + 1; ; q++) {
         if (*q != '/' && *q != '\0') continue;
