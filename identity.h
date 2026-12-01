@@ -9,6 +9,11 @@
 #define BRIDGE_VERSION "dev"
 #endif
 
+// Largest plaintext frame this bridge accepts from the backend, advertised as
+// identity `maxFrame`. The backend keeps older bridges (no field) at 64 KiB.
+// Outbound frames stay capped at MAX_MSG (main.c).
+#define BRIDGE_MAX_RECV_FRAME (1024 * 1024)
+
 // Build identity JSON into out. Returns length written, or -1 on overflow.
 // `top_level`: when non-zero, emit just the inner data object (for embedding
 // in other payloads like enroll redeem). When zero, wrap as a control message.

@@ -167,7 +167,7 @@ static char *bridge_expand_tilde(const char *p) {
 #define SESSION_ID_LEN       36
 #define BLOCK_ID_CAP         64
 #define MODEL_ID_CAP         128   // model slugs: id charset plus ":" and "/"
-#define MAX_MSG              (64 * 1024)
+#define MAX_MSG              (64 * 1024)   // outbound frame (peer's receive cap)
 
 
 // ── Session ─────────────────────────────────────────────────────────────────
@@ -374,10 +374,12 @@ typedef struct {
     int cmd_mode;
     char sentinel[SENTINEL_CAP];
     size_t sentinel_len;
+    // Path of this step's staged wrapper (Windows) or command body (POSIX,
+    // stage_cmd_file), deleted when the step ends. Empty when unused.
 #ifdef _WIN32
-    // Path of this step's staged wrapper (see stage_wrapper_file), deleted
-    // when the step ends. Empty when unused.
     char wrapper_path[MAX_PATH];
+#else
+    char wrapper_path[1024];
 #endif
     // Per-step routing (echoed in OUTPUT/STEP_DONE while running).
     char run_block_id[BLOCK_ID_CAP + 1];
@@ -677,7 +679,7 @@ typedef struct {
     session_t *sessions;     // heap, length = g_max_sessions
     uint8_t  pty_buf[BUF_SIZE];
 
-    uint8_t  msg_buf[MAX_MSG];
+    uint8_t  msg_buf[BRIDGE_MAX_RECV_FRAME];   // inbound plaintext (identity maxFrame)
 } edge_t;
 
 // Runtime cap, set once in main() before edge_t is allocated. All loops over
@@ -1409,14 +1411,51 @@ static void ob_close(edge_t *e, session_t *s);
 // the bridge also stores in credentials.json — inside the per-user temp dir,
 // so a straggler is not a new exposure.
 static void unstage_wrapper_file(session_t *s) {
-#ifdef _WIN32
     if (!s->wrapper_path[0]) return;
     (void)remove(s->wrapper_path);
     s->wrapper_path[0] = '\0';
-#else
-    (void)s;
-#endif
 }
+
+#ifndef _WIN32
+// Commands at least this long are staged to a file instead of typed into the
+// PTY: bash reads typed input a byte at a time, so a 700 KB command (2.8 MB as
+// an octal literal) held the single-threaded bridge in write_all for 3.4 s.
+// Up to STAGE_INLINE_MAX a failed staging falls back to typing (≤ ~1 s, the
+// pre-1 MiB-frame ceiling); above it the RUN fails rather than stall the loop.
+#define STAGE_CMD_MIN    4096
+#define STAGE_INLINE_MAX (64 * 1024)
+
+// Writes the raw command to a fresh 0600 file in /tmp (absolute, so the RUN's
+// cd can't break it; writable under the Linux jail) and puts the RUN body that
+// yields it (`cat -- '<path>'`) into *body. The bytes reach eval exactly as
+// `printf '<octal>'` would give them. -1: nothing staged.
+static int stage_cmd_file(session_t *s, const char *cmd, size_t cmd_len,
+                          char **body, size_t *body_len) {
+    unstage_wrapper_file(s);
+    uint8_t rnd[8];
+    noise_random(rnd, sizeof rnd);
+    char hex[17];
+    hex_encode(hex, rnd, sizeof rnd);
+    int pn = snprintf(s->wrapper_path, sizeof s->wrapper_path, "/tmp/tfa-run-%s.cmd", hex);
+    // O_EXCL: never adopt a file someone else planted at this name.
+    int fd = open(s->wrapper_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) { s->wrapper_path[0] = '\0'; return -1; }
+    size_t off = 0;
+    while (off < cmd_len) {
+        ssize_t w = write(fd, cmd + off, cmd_len - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+    if (close(fd) != 0 || off != cmd_len) { unstage_wrapper_file(s); return -1; }
+    size_t cap = (size_t)pn + 16;
+    char *b = malloc(cap);
+    if (!b) { unstage_wrapper_file(s); return -1; }
+    *body_len = (size_t)snprintf(b, cap, "cat -- '%s'", s->wrapper_path);
+    *body = b;
+    return 0;
+}
+#endif
 
 #ifdef _WIN32
 // Writes `wrapped` to a fresh temp file and emits the line that sources it
@@ -2957,6 +2996,7 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
         // already-closed slots (e.g. run_finish() already tore down a
         // one-shot on its way out).
         #define RUN_FAIL_CLEANUP() do { \
+            unstage_wrapper_file(s); \
             if (created && s->active) { bridge_pty_close(&s->pty); s->active = 0; s->state = SESS_IDLE; } \
         } while (0)
 
@@ -3205,15 +3245,32 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
         // $(…) costs an MSYS fork (~16 ms): keep the command raw.
         char *body = cmd; size_t body_len = cmd_len;
 #else
-        size_t body_len = s->cmd_mode ? cmd_len : sh_octal_lit_len(cmd, cmd_len);
-        char *body = s->cmd_mode ? cmd : malloc(body_len + 1);
-        if (!body) { free(cmd); RUN_FAIL_CLEANUP(); return send_error(e, NULL, 0, bid, bid_len, "OOM", "out of memory"); }
-        if (!s->cmd_mode) sh_octal_lit(cmd, cmd_len, body);
+        // body is the command whose stdout eval runs: the staged file, or the
+        // command typed in as a printf octal literal (no tty rewriting).
+        char *body = NULL; size_t body_len = 0;
+        if (cmd_len >= STAGE_CMD_MIN && stage_cmd_file(s, cmd, cmd_len, &body, &body_len) != 0
+            && cmd_len > STAGE_INLINE_MAX) {
+            int err = errno;
+            free(cmd); RUN_FAIL_CLEANUP();
+            char m[160];
+            snprintf(m, sizeof m, "could not stage the %zu-byte command in /tmp (%s)", cmd_len, strerror(err));
+            return send_error(e, NULL, 0, bid, bid_len, "STAGE_FAILED", m);
+        }
+        if (!body) {
+            body_len = sh_octal_lit_len(cmd, cmd_len) + 9;   // printf '…'
+            body = malloc(body_len + 1);
+            if (!body) { free(cmd); RUN_FAIL_CLEANUP(); return send_error(e, NULL, 0, bid, bid_len, "OOM", "out of memory"); }
+            memcpy(body, "printf '", 8);
+            sh_octal_lit(cmd, cmd_len, body + 8);
+            body[body_len - 1] = '\'';
+            body[body_len] = '\0';
+        }
 #endif
 #ifdef _WIN32
 #  define RUN_BODY_FMT "( %.*s\n)"
 #else
-#  define RUN_BODY_FMT "( eval \" $(printf '%.*s')\"\n)"
+// A staged file that can't be read fails the step (126) instead of eval'ing "".
+#  define RUN_BODY_FMT "( __tfa_cmd=$(%.*s) || { echo 'bridge: could not read the staged command' >&2; exit 126; }; eval \"unset __tfa_cmd; $__tfa_cmd\"\n)"
 #endif
         size_t wrapped_cap = body_len + s->sentinel_len + s->begin_len
                              + sizeof(e->subagent_token) + sizeof(s->agent_settings_id)
@@ -4309,8 +4366,8 @@ static int run(edge_t *e, const char *device_id, const char *device_secret,
         fail(e, "failed to initialize noise (bad server pubkey?)");
         return -1;
     }
-    // ws rx capacity: plaintext MAX_MSG + Noise auth tag (16) + WS header slack.
-    if (ws_connect(&e->ws, host, port, path, MAX_MSG + NOISE_TAG_LEN + 16, 10000) != 0) {
+    // ws rx capacity: inbound plaintext + Noise auth tag (16) + WS header slack.
+    if (ws_connect(&e->ws, host, port, path, BRIDGE_MAX_RECV_FRAME + NOISE_TAG_LEN + 16, 10000) != 0) {
         fail(e, "%s", e->ws.err);
         noise_ws_wipe(&e->noise);
         return -1;
