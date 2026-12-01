@@ -84,9 +84,8 @@ long bridge_pty_write_input_nb(bridge_pty_t *p, const void *buf, size_t len);
 // job object. Returns 1 if anything was signalled.
 int bridge_pty_kill_tree(bridge_pty_t *p);
 
-// Canonical (line-assembly) mode on/off on the slave. RUN delivers its wrapper
-// raw (ICANON caps a line at MAX_CANON — 1024 on macOS — and drops the rest);
-// a parked step flips it on so user INPUT gets ^D / erase semantics.
+// Canonical (line-assembly) mode on/off on the slave. On from spawn; each RUN
+// re-enables it before typing, in case a previous command left it off, so INPUT gets ^D / erase.
 // No-op on Windows (ConPTY has no line discipline). Returns 0 on success.
 int bridge_pty_set_canon(bridge_pty_t *p, int on);
 

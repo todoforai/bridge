@@ -77,10 +77,10 @@ static void run_step(edge_t *e, session_t *s, const char *cmd, int no_input, int
     s->begin_dropped = 0;
     char wrapped[16384];
     int wn = snprintf(wrapped, sizeof wrapped,
-        "stty icanon; printf '\\n__BRIDGE_''%s\\n'; { %s\n}; __RC=$?; printf '\\n%s:%%d\\n' \"$__RC\"\n",
+        "printf '\\n__BRIDGE_''%s\\n'; { %s\n}; __RC=$?; printf '\\n%s:%%d\\n' \"$__RC\"\n",
         s->begin_sentinel + 9, cmd, s->sentinel);
     assert(wn > 0 && (size_t)wn < sizeof wrapped);
-    (void)bridge_pty_set_canon(&s->pty, 0);   // as the RUN handler does
+    (void)bridge_pty_set_canon(&s->pty, 1);   // as the RUN handler does before typing
     assert(bridge_pty_write_all(&s->pty, wrapped, (size_t)wn) == 0);
 
     for (int waited = 0; waited < budget_ms && !g_done && !g_parked; waited += 20) {
@@ -143,24 +143,21 @@ int main(void) {
     if (g_pwd == 0) { printf("FAIL [passwordPrompt flag not set]\n"); failures++; }
     settle(e, s, "x\n");
 
-    // One long line, as every tool install is. Canonical mode caps a line at
-    // MAX_CANON (1024 macOS / 4096 Linux) and drops the rest with a BEL — the
-    // shell then never sees the newline and the step "fails to deliver".
-    {
-        static char big[8192];
-        int n = snprintf(big, sizeof big, "echo ");
-        while (n < 6000) big[n++] = 'x';
-        n += snprintf(big + n, sizeof big - (size_t)n, " | wc -c | tr -d ' '");
-        run_step(e, s, big, 1, 30000);
-        expect("6kB command line delivered", 0, 1);
-    }
-
     // A parked step gets canonical mode back: ^D must release `cat`'s read.
     run_step(e, s, "printf 'paste, then ^D: '; cat >/dev/null; echo eof", 0, 30000);
     expect("cat parks", 1, 0);
     settle(e, s, "\x04");
     if (s->state == SESS_RUNNING) { printf("FAIL [^D did not release parked cat]\n"); failures++; }
     else printf("ok   [%-32s]\n", "^D releases parked cat");
+
+    // A command that leaves the tty raw must not cost the next step its ^D.
+    run_step(e, s, "stty -icanon", 1, 5000);
+    expect("stty -icanon step", 0, 1);
+    run_step(e, s, "printf 'paste, then ^D: '; cat >/dev/null; echo eof", 0, 30000);
+    expect("cat parks after raw step", 1, 0);
+    settle(e, s, "\x04");
+    if (s->state == SESS_RUNNING) { printf("FAIL [^D did not release cat after raw step]\n"); failures++; }
+    else printf("ok   [%-32s]\n", "^D releases cat after raw step");
 
     // Deadline park, then a resume re-arms it. A prompt the probe can't see
     // (`read` from a pipe-less redirect keeps it off the tty: `cat` waits on

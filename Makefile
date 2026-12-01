@@ -162,6 +162,17 @@ test-bg-win: agent_browser_guard.h | build
 	    -o build/test-bg-win.exe test/test_bg.c $(filter-out entry_main.c main.c,$(WIN_SRCS)) \
 	    -lws2_32 -ladvapi32 -luserenv -lshell32 -lole32
 
+# test/test_run_bytes.c for Windows (ConPTY + Git Bash); run the .exe on a Windows host.
+.PHONY: test-run-bytes-win
+test-run-bytes-win: agent_browser_guard.h | build
+	zig cc -target x86_64-windows-gnu \
+	    -U_WIN32_WINNT -UNTDDI_VERSION -UWINVER \
+	    -D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A000006 -DWINVER=0x0A00 \
+	    -Wno-macro-redefined -DBRIDGE_VERSION='"test"' \
+	    -O0 -g -iquote . -I$(CORE)/noise -I$(CORE)/cli -I$(CORE)/login \
+	    -o build/test-run-bytes-win.exe test/test_run_bytes.c $(filter-out entry_main.c main.c,$(WIN_SRCS)) \
+	    -lws2_32 -ladvapi32 -luserenv -lshell32 -lole32
+
 # bridge_pty_close must never block the single-threaded event loop.
 .PHONY: test-pty-close
 test-pty-close: | build

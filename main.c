@@ -71,6 +71,7 @@ static void *memmem_compat(const void *h, size_t hl, const void *n, size_t nl) {
 }
 #  define memmem(h, hl, n, nl) memmem_compat((h), (hl), (n), (nl))
 #else
+#  include <dirent.h>       // sweep_run_dir
 #  include <fcntl.h>
 #  include <poll.h>
 #  include <pwd.h>          // getpwnam/getpwuid for ~user expansion
@@ -168,6 +169,7 @@ static char *bridge_expand_tilde(const char *p) {
 #define BLOCK_ID_CAP         64
 #define MODEL_ID_CAP         128   // model slugs: id charset plus ":" and "/"
 #define MAX_MSG              (64 * 1024)   // outbound frame (peer's receive cap)
+#define RUN_PATH_CAP         300           // staged RUN file base path (run_dir + name)
 
 
 // ── Session ─────────────────────────────────────────────────────────────────
@@ -374,13 +376,10 @@ typedef struct {
     int cmd_mode;
     char sentinel[SENTINEL_CAP];
     size_t sentinel_len;
-    // Path of this step's staged wrapper (Windows) or command body (POSIX,
-    // stage_cmd_file), deleted when the step ends. Empty when unused.
-#ifdef _WIN32
-    char wrapper_path[MAX_PATH];
-#else
-    char wrapper_path[1024];
-#endif
+    // Base path of this step's staged files (stage_run_files): `<base>.cmd`
+    // holds the command, `<base>.sh` the wrapper. Deleted when the step ends.
+    // Empty when nothing is staged.
+    char wrapper_path[RUN_PATH_CAP];
     // Per-step routing (echoed in OUTPUT/STEP_DONE while running).
     char run_block_id[BLOCK_ID_CAP + 1];
     size_t run_block_id_len;
@@ -529,32 +528,6 @@ static int output_tail_is_prompt(const session_t *s) {
 #define SUDO_ASKPASS_FN \
     "[ -n \"$SUDO_ASKPASS\" ] && sudo() ( for a; do case $a in --) break;; --stdin|-S|-[!-]*S*) exec sudo \"$@\";; esac; done; exec sudo -A \"$@\" ); "
 
-// First thing a RUN wrapper does. The wrapper is delivered with ICANON off
-// (MAX_CANON, see bridge_pty_spawn) and must be back on BEFORE the command
-// runs: a Linux reader that enters read() in raw mode latches minimum=1 and
-// never sees the 0-byte canonical EOF, so a later tcsetattr from the bridge
-// cannot make ^D release it (lost ~1/40 steps under load). Done by the shell
-// itself, the flip sits on the shell's own timeline — no race against the
-// event loop's marker scan, which keeps flipping as the no-stty fallback.
-// Cost: one fork+exec, ~0.6 ms on Linux.
-//
-// macOS: empty. XNU has no such latch — a reader already blocked in a raw
-// read() picks up ICANON from a later tcsetattr and ^D releases it (probe:
-// 40/40 on macOS, 0/40 on Linux), so the bridge-side flip after the begin
-// marker (begin_drain_scan → bridge_pty_set_canon) is sufficient. The marker
-// is printed only after the shell has parsed the whole wrapper, so the
-// PENDIN/MAX_CANON hazard of flipping early does not apply either. What the
-// stty cost there: fork+exec is ~75 ms on macOS, i.e. most of a pooled step.
-//
-// Windows: empty too. ConPTY has no host-side ICANON, so the bridge never
-// turns it off (bridge_pty_set_canon is a no-op) and the MSYS stty only
-// re-sets a bit that is already set — for the price of an MSYS fork, 16 ms
-// of a 32 ms pooled step (measured on Git for Windows bash).
-#if defined(__APPLE__) || defined(_WIN32)
-#  define CANON_ON ""
-#else
-#  define CANON_ON "stty icanon 2>/dev/null; "
-#endif
 
 // Windows only: `nohup PROG…` / `setsid PROG…` in a RUN would not survive the
 // step — the one-shot job object is terminated and the ConPTY closed at
@@ -735,54 +708,6 @@ static void hex_encode(char *out, const uint8_t *in, size_t n) {
     out[n*2] = '\0';
 }
 
-// POSIX RUN delivery: the command travels as a printf octal literal and the
-// wrapper runs `eval " $(printf '<lit>')"` instead of `( <cmd> )`, so the PTY
-// line discipline only ever sees plain ASCII. Typed raw (before this), the
-// command's bytes went through the tty's input processing (ICRNL and ISIG
-// always, VEOF/VKILL/VERASE once the wrapper's `stty icanon` ran): a
-// heredoc's CRLF arrived as LF LF, a `\x03` killed the step and wedged the
-// session, `\x04` vanished — and the shell reads the wrapper from the tty, so
-// there was no way to keep them out. Measured on dash/bash/busybox/zsh:
-// every byte 0x01-0xff round-trips; NUL cannot exist in a shell word anyway.
-//
-// Only [A-Za-z0-9] and punctuation that is inert inside '…' inside "$(…)"
-// stay literal; everything else, including ' \ % " ( ) ` ! # (old bash 3.2,
-// macOS /bin/sh, mis-scans quotes/parens inside "$(…)"), is \NNN. A leading
-// `-` is escaped too (printf would take it as an option). A digit after an
-// escape is safe: printf octal is at most 3 digits and we always emit 3. The
-// space before $(…) keeps a command starting with `-` from being an eval
-// option (bash).
-//
-// Same semantics as the subshell it replaces: eval runs inside `( … )`, so
-// `exit N`, `cd`, `set -e`, heredocs and functions behave as before. Trailing
-// newlines are dropped by $(…) — harmless for shell text. A syntax error now
-// fails the step (rc 2) instead of leaving the shell at PS2 until timeout.
-// Cost: up to 4x the bytes, ~0.5 ms per step (one $(printf) + eval).
-static int sh_octal_plain(unsigned char b, size_t i) {
-    if ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')) return 1;
-    if (b == '-') return i > 0;
-    return b && strchr(" $&*+,./:;<=>?@[]^_{|}~", b) != NULL;
-}
-
-static size_t sh_octal_lit_len(const char *c, size_t n) {
-    size_t out = 0;
-    for (size_t i = 0; i < n; i++) out += sh_octal_plain((unsigned char)c[i], i) ? 1 : 4;
-    return out;
-}
-
-static size_t sh_octal_lit(const char *c, size_t n, char *out) {
-    size_t o = 0;
-    for (size_t i = 0; i < n; i++) {
-        unsigned char b = (unsigned char)c[i];
-        if (sh_octal_plain(b, i)) { out[o++] = (char)b; continue; }
-        out[o++] = '\\';
-        out[o++] = (char)('0' + (b >> 6));
-        out[o++] = (char)('0' + ((b >> 3) & 7));
-        out[o++] = (char)('0' + (b & 7));
-    }
-    return o;
-}
-
 // Build a UUID v4 string into out[37].
 static void gen_uuid_v4(char out[37]) {
     uint8_t b[16];
@@ -940,6 +865,7 @@ static session_t *free_slot(edge_t *e) {
 
 // Forward decls used by evict_lru_idle().
 static void send_exit(edge_t *e, session_t *s, int code);
+static void unstage_wrapper_file(session_t *s);
 static void flush_output(edge_t *e, session_t *s);
 
 // LRU eviction: when the array is full and a RUN needs a slot, SIGKILL the
@@ -962,6 +888,7 @@ static session_t *evict_lru_idle(edge_t *e) {
     send_exit(e, victim, -9);
     bridge_pty_close(&victim->pty);
     victim->active = 0;
+    unstage_wrapper_file(victim);   // a parked step still owned its files
     return victim;
 }
 
@@ -1394,106 +1321,149 @@ static void ob_reset(out_policy_t *ob);
 static void ob_feed(edge_t *e, session_t *s, const uint8_t *d, size_t n);
 static void ob_close(edge_t *e, session_t *s);
 
-// ── Wrapper staging (Windows) ───────────────────────────────────────────────
-// MSYS bash reads console input a character at a time and pays ~0.32 ms per
-// character (measured on Git for Windows: a 700-byte line costs 236 ms, while
-// eight commands in 66 bytes cost 31 ms — the price is per byte, not per
-// command). The RUN wrapper is several hundred bytes, so typing it in is most
-// of a Windows step: writing it to a file and sending `. '<path>'` instead
-// took a full round-trip from 424 ms to 176 ms.
+// ── RUN staging ─────────────────────────────────────────────────────────────
+// A RUN never types its command into the PTY. The command goes to
+// `<base>.cmd`, the wrapper (sentinels, env, `( . '<base>.cmd' )`) to
+// `<base>.sh`, and the shell gets one ~60-byte line: `. '<base>.sh'`.
 //
-// The file cannot delete itself — bash keeps a sourced file open and re-reads
-// it as it executes, so an `rm` on its first line hangs the step (measured).
-// The bridge deletes it when the step ends; that fails while a shell still
-// holds it (a timed-out RUN keeps running), leaving the file until the next
-// step on that session or process exit. Contents are the same wrapper the
-// shell gets as its environment anyway — including the device token, which
-// the bridge also stores in credentials.json — inside the per-user temp dir,
-// so a straggler is not a new exposure.
-static void unstage_wrapper_file(session_t *s) {
-    if (!s->wrapper_path[0]) return;
-    (void)remove(s->wrapper_path);
-    s->wrapper_path[0] = '\0';
-}
+// Why: typed input is read a byte at a time — bash took 3.4 s for a 700 KB
+// command (which froze the single-threaded bridge), MSYS bash pays ~0.32 ms
+// per byte, and the tty rewrites bytes (^C, ^D, CRLF) unless they are
+// escaped. From a file: every byte arrives as sent, the bridge's write is
+// ~60 bytes, a 50-byte step costs ~1 ms (Linux bash) instead of ~8 ms.
+// The command is a separate file sourced in a subshell, not pasted into the
+// wrapper: one huge `( … )` compound is parsed as a whole, superlinearly (MSYS
+// bash ≥90 s, zsh minutes at 200-700 KB), whereas `.` parses command by command.
+// A syntax error or a missing file fails only that subshell, so the wrapper
+// still reports the exit code.
+//
+// Files live in a per-user 0700 dir (run_dir). bash keeps a sourced file open
+// and re-reads it while executing, so the bridge deletes both when the step
+// ends; on Windows that fails while a timed-out step still runs, leaving them
+// until the next step on that session or process exit. They hold the same
+// device token the shell gets in its env and credentials.json already stores.
 
-#ifndef _WIN32
-// Commands at least this long are staged to a file instead of typed into the
-// PTY: bash reads typed input a byte at a time, so a 700 KB command (2.8 MB as
-// an octal literal) held the single-threaded bridge in write_all for 3.4 s.
-// Up to STAGE_INLINE_MAX a failed staging falls back to typing (≤ ~1 s, the
-// pre-1 MiB-frame ceiling); above it the RUN fails rather than stall the loop.
-#define STAGE_CMD_MIN    4096
-#define STAGE_INLINE_MAX (64 * 1024)
-
-// Writes the raw command to a fresh 0600 file in /tmp (absolute, so the RUN's
-// cd can't break it; writable under the Linux jail) and puts the RUN body that
-// yields it (`cat -- '<path>'`) into *body. The bytes reach eval exactly as
-// `printf '<octal>'` would give them. -1: nothing staged.
-static int stage_cmd_file(session_t *s, const char *cmd, size_t cmd_len,
-                          char **body, size_t *body_len) {
-    unstage_wrapper_file(s);
-    uint8_t rnd[8];
-    noise_random(rnd, sizeof rnd);
-    char hex[17];
-    hex_encode(hex, rnd, sizeof rnd);
-    int pn = snprintf(s->wrapper_path, sizeof s->wrapper_path, "/tmp/tfa-run-%s.cmd", hex);
-    // O_EXCL: never adopt a file someone else planted at this name.
-    int fd = open(s->wrapper_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    if (fd < 0) { s->wrapper_path[0] = '\0'; return -1; }
-    size_t off = 0;
-    while (off < cmd_len) {
-        ssize_t w = write(fd, cmd + off, cmd_len - off);
-        if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) break;
-        off += (size_t)w;
-    }
-    if (close(fd) != 0 || off != cmd_len) { unstage_wrapper_file(s); return -1; }
-    size_t cap = (size_t)pn + 16;
-    char *b = malloc(cap);
-    if (!b) { unstage_wrapper_file(s); return -1; }
-    *body_len = (size_t)snprintf(b, cap, "cat -- '%s'", s->wrapper_path);
-    *body = b;
-    return 0;
-}
-#endif
-
+// POSIX: /tmp/todoforai-<uid> — on Linux usually tmpfs (RAM), and writable
+// under the Landlock jail. Checked on every call (cheap: mkdir+lstat) because
+// tmp cleaners may remove it; refuses a dir someone else owns or planted.
+// Windows: <per-user temp>/todoforai-run, ASCII only — the path is typed into a
+// UTF-8 ConPTY but created through the ANSI API, which disagree outside ASCII
+// (a quote would break the quoting). Returns 0 and fills `out`, else -1.
+static int run_dir(char *out, size_t cap) {
 #ifdef _WIN32
-// Writes `wrapped` to a fresh temp file and emits the line that sources it
-// (`. '<path>'\n`) into `out`; returns its length, or -1 if anything failed —
-// the caller then types the wrapper in, which is slow but always correct.
-static int stage_wrapper_file(session_t *s, const char *wrapped, size_t wn,
-                              char *out, size_t out_cap) {
-    unstage_wrapper_file(s);
     char dir[MAX_PATH];
     DWORD dn = GetTempPathA((DWORD)sizeof dir, dir);
     if (dn == 0 || dn >= sizeof dir) return -1;
-    // The path is created through the ANSI API but typed into a UTF-8 ConPTY:
-    // outside ASCII the two disagree and bash would open a different name (or
-    // none) with no sentinel to end the step. A quote would break the quoting
-    // below. Bail out to the inline wrapper for such a temp dir.
     for (DWORD i = 0; i < dn; i++) {
         if ((unsigned char)dir[i] >= 0x80 || dir[i] == '\'') return -1;
         if (dir[i] == '\\') dir[i] = '/';   // MSYS takes either; '\' is an escape to bash
     }
+    int n = snprintf(out, cap, "%stodoforai-run", dir);   // not "todoforai": the default cwd
+    if (n <= 0 || (size_t)n >= cap) return -1;
+    if (!CreateDirectoryA(out, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) return -1;
+    return 0;
+#else
+    int n = snprintf(out, cap, "/tmp/todoforai-%lu", (unsigned long)getuid());
+    if (n <= 0 || (size_t)n >= cap) return -1;
+    if (mkdir(out, 0700) != 0 && errno != EEXIST) return -1;
+    struct stat st;
+    if (lstat(out, &st) != 0) return -1;
+    if (!S_ISDIR(st.st_mode) || st.st_uid != getuid()) { errno = EACCES; return -1; }
+    if ((st.st_mode & 0777) != 0700 && chmod(out, 0700) != 0) return -1;
+    return 0;
+#endif
+}
+
+// Create `path` (must not exist: never adopt a planted file) holding `data`.
+static int write_new_file(const char *path, const char *data, size_t len) {
+#ifdef _WIN32
+    HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                           FILE_ATTRIBUTE_TEMPORARY, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    DWORD w = 0;
+    BOOL ok = WriteFile(h, data, (DWORD)len, &w, NULL) && w == (DWORD)len;
+    CloseHandle(h);
+    if (!ok) { (void)remove(path); return -1; }
+    return 0;
+#else
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, data + off, len - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+    if (close(fd) != 0 || off != len) { (void)unlink(path); return -1; }
+    return 0;
+#endif
+}
+
+// Startup: drop staged files a killed bridge left behind. Only ones older
+// than a day — another bridge of this user may be running a step right now.
+static void sweep_run_dir(void) {
+#ifndef _WIN32
+    char dir[RUN_PATH_CAP];
+    if (run_dir(dir, sizeof dir) != 0) return;
+    DIR *d = opendir(dir);
+    if (!d) return;
+    time_t cutoff = time(NULL) - 24 * 3600;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (strncmp(de->d_name, "tfa-run-", 8) != 0) continue;
+        struct stat st;
+        if (fstatat(dirfd(d), de->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0 && st.st_mtime < cutoff)
+            (void)unlinkat(dirfd(d), de->d_name, 0);
+    }
+    closedir(d);
+#endif
+}
+
+static void unstage_wrapper_file(session_t *s) {
+    if (!s->wrapper_path[0]) return;
+    char f[RUN_PATH_CAP + 8];
+    snprintf(f, sizeof f, "%s.cmd", s->wrapper_path); (void)remove(f);
+    snprintf(f, sizeof f, "%s.sh",  s->wrapper_path); (void)remove(f);
+    s->wrapper_path[0] = '\0';
+}
+
+// Step 1: write the command to `<base>.cmd` (new random base) and put the
+// wrapper body that runs it, `. '<base>.cmd'`, into `body`. Returns its
+// length, or -1 with nothing staged.
+static int stage_run_cmd(session_t *s, const char *cmd, size_t cmd_len,
+                         char *body, size_t body_cap) {
+    unstage_wrapper_file(s);
+    char dir[RUN_PATH_CAP - 32];
+    if (run_dir(dir, sizeof dir) != 0) return -1;
     uint8_t rnd[8];
     noise_random(rnd, sizeof rnd);
     char hex[17];
     hex_encode(hex, rnd, sizeof rnd);
-    if (snprintf(s->wrapper_path, sizeof s->wrapper_path, "%stfa-run-%s.sh", dir, hex)
-            >= (int)sizeof s->wrapper_path) { s->wrapper_path[0] = '\0'; return -1; }
-    int n = snprintf(out, out_cap, ". '%s'\n", s->wrapper_path);
-    if (n <= 0 || (size_t)n >= out_cap) { s->wrapper_path[0] = '\0'; return -1; }
-    // CREATE_NEW: never adopt a file someone else planted at this name.
-    HANDLE h = CreateFileA(s->wrapper_path, GENERIC_WRITE, 0, NULL, CREATE_NEW,
-                           FILE_ATTRIBUTE_TEMPORARY, NULL);
-    if (h == INVALID_HANDLE_VALUE) { s->wrapper_path[0] = '\0'; return -1; }
-    DWORD written = 0;
-    BOOL ok = WriteFile(h, wrapped, (DWORD)wn, &written, NULL) && written == (DWORD)wn;
-    CloseHandle(h);
-    if (!ok) { unstage_wrapper_file(s); return -1; }
+    snprintf(s->wrapper_path, sizeof s->wrapper_path, "%s/tfa-run-%s", dir, hex);
+    char f[RUN_PATH_CAP + 8];
+    snprintf(f, sizeof f, "%s.cmd", s->wrapper_path);
+    int n = snprintf(body, body_cap, ". '%s'", f);
+    if (n <= 0 || (size_t)n >= body_cap || write_new_file(f, cmd, cmd_len) != 0) {
+        s->wrapper_path[0] = '\0';
+        return -1;
+    }
     return n;
 }
-#endif
+
+// Step 2: write the wrapper to `<base>.sh` and put the line that sources it,
+// `. '<base>.sh'\n`, into `line`. Returns its length, or -1 (files removed).
+static int stage_run_wrapper(session_t *s, const char *wrapped, size_t wn,
+                             char *line, size_t line_cap) {
+    char f[RUN_PATH_CAP + 8];
+    snprintf(f, sizeof f, "%s.sh", s->wrapper_path);
+    int n = snprintf(line, line_cap, ". '%s'\n", f);
+    if (n <= 0 || (size_t)n >= line_cap || write_new_file(f, wrapped, wn) != 0) {
+        unstage_wrapper_file(s);
+        return -1;
+    }
+    return n;
+}
 
 // Park a running step: hand the RUN back to the backend (STEP_AWAITING_INPUT)
 // while the shell keeps running. Used by the stdin-blocked probe and by an
@@ -1861,9 +1831,6 @@ static int begin_drain_scan(session_t *s) {
         if (s->begin_dropped > BEGIN_DRAIN_MAX) {
             fprintf(stderr, "begin drain overflow on %s — passing output through\n", s->session_id);
             s->draining_begin = 0;
-            // Same canonical-mode restore as the normal exit below: the
-            // wrapper is long gone, so INPUT still needs ^D and line editing.
-            (void)bridge_pty_set_canon(&s->pty, 1);
             return 1;  // keep tail_buf as ordinary output (redact_token still
                        // scrubs the device token from anything we emit)
         }
@@ -1891,11 +1858,6 @@ static int begin_drain_scan(session_t *s) {
     memmove(s->tail_buf, s->tail_buf + at, s->tail_len - at);
     s->tail_len -= at;
     s->draining_begin = 0;
-    // Restore canonical mode so INPUT gets ^D and line editing: the primary
-    // path on macOS (CANON_ON is empty there), the no-stty fallback on Linux
-    // where a reader already blocked in raw mode would not pick this up —
-    // hence the in-wrapper stty (see CANON_ON).
-    (void)bridge_pty_set_canon(&s->pty, 1);
     return 1;
 }
 
@@ -3240,44 +3202,32 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
             free(cmd); RUN_FAIL_CLEANUP();
             return send_error(e, NULL, 0, bid, bid_len, "INTERNAL", "cwd too long");
         }
+        // The command runs from its staged file (see RUN staging). Windows
+        // only: a temp dir that can't be used falls back to the raw command
+        // inside a typed wrapper (slow, but MSYS reads it unmangled).
+        char body_buf[RUN_PATH_CAP + 16];
+        const char *body = body_buf;
+        int sn_cmd = s->cmd_mode ? -1 : stage_run_cmd(s, cmd, cmd_len, body_buf, sizeof body_buf);
+        size_t body_len = sn_cmd > 0 ? (size_t)sn_cmd : 0;
+        if (sn_cmd < 0) {
 #ifdef _WIN32
-        // The wrapper is staged to a file below (no tty in the way), and a
-        // $(…) costs an MSYS fork (~16 ms): keep the command raw.
-        char *body = cmd; size_t body_len = cmd_len;
+            body = cmd; body_len = cmd_len;   // also cmd.exe: its own wrapper
 #else
-        // body is the command whose stdout eval runs: the staged file, or the
-        // command typed in as a printf octal literal (no tty rewriting).
-        char *body = NULL; size_t body_len = 0;
-        if (cmd_len >= STAGE_CMD_MIN && stage_cmd_file(s, cmd, cmd_len, &body, &body_len) != 0
-            && cmd_len > STAGE_INLINE_MAX) {
             int err = errno;
             free(cmd); RUN_FAIL_CLEANUP();
             char m[160];
-            snprintf(m, sizeof m, "could not stage the %zu-byte command in /tmp (%s)", cmd_len, strerror(err));
+            snprintf(m, sizeof m, "could not stage the command in /tmp/todoforai-%lu (%s)",
+                     (unsigned long)getuid(), strerror(err));
             return send_error(e, NULL, 0, bid, bid_len, "STAGE_FAILED", m);
-        }
-        if (!body) {
-            body_len = sh_octal_lit_len(cmd, cmd_len) + 9;   // printf '…'
-            body = malloc(body_len + 1);
-            if (!body) { free(cmd); RUN_FAIL_CLEANUP(); return send_error(e, NULL, 0, bid, bid_len, "OOM", "out of memory"); }
-            memcpy(body, "printf '", 8);
-            sh_octal_lit(cmd, cmd_len, body + 8);
-            body[body_len - 1] = '\'';
-            body[body_len] = '\0';
-        }
 #endif
-#ifdef _WIN32
-#  define RUN_BODY_FMT "( %.*s\n)"
-#else
-// A staged file that can't be read fails the step (126) instead of eval'ing "".
-#  define RUN_BODY_FMT "( __tfa_cmd=$(%.*s) || { echo 'bridge: could not read the staged command' >&2; exit 126; }; eval \"unset __tfa_cmd; $__tfa_cmd\"\n)"
-#endif
+        }
+#define RUN_BODY_FMT "( %.*s\n)"
         size_t wrapped_cap = body_len + s->sentinel_len + s->begin_len
                              + sizeof(e->subagent_token) + sizeof(s->agent_settings_id)
                              + sizeof(idenv) + sizeof(e->api_url)
                              + sizeof(fenv) + sizeof(cenv) + sizeof(tz_env) + strlen(cdpre) + strlen(dshim) + 384;
         char *wrapped = malloc(wrapped_cap);
-        if (!wrapped) { if (body != cmd) free(body); free(cmd); RUN_FAIL_CLEANUP(); return send_error(e, NULL, 0, bid, bid_len, "OOM", "out of memory"); }
+        if (!wrapped) { free(cmd); RUN_FAIL_CLEANUP(); return send_error(e, NULL, 0, bid, bid_len, "OOM", "out of memory"); }
         int wn;
         if (s->cmd_mode) {
             // cmd.exe dialect. Two separate lines: %ERRORLEVEL% expands at
@@ -3292,7 +3242,7 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
                 (int)cmd_len, cmd, s->sentinel + 9);
         } else if (e->subagent_token[0]) {
             wn = snprintf(wrapped, wrapped_cap,
-                CANON_ON "%sprintf '\\n__BRIDGE_''%s\\n'; "
+                "%sprintf '\\n__BRIDGE_''%s\\n'; "
                 "export TODOFORAI_API_TOKEN=%s TODOFORAI_API_URL=%s%s%s%s%s%s%s; " SUDO_ASKPASS_FN "%strap : INT; " RUN_BODY_FMT "; __RC=$?; printf '\\n%s:%%d:\\n' \"$__RC\"\n",
                 cdpre,
                 s->begin_sentinel + 9 /* skip "__BRIDGE_" */,
@@ -3307,7 +3257,7 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
                 // idenv is ` KEY=val` fragments and may be empty, so `export`
                 // is emitted only when there is something to export; fenv/cenv
                 // are full `; export …` / `; unset …` statements.
-                CANON_ON "%sprintf '\\n__BRIDGE_''%s\\n'%s%s%s%s%s; "
+                "%sprintf '\\n__BRIDGE_''%s\\n'%s%s%s%s%s; "
                 SUDO_ASKPASS_FN "%strap : INT; " RUN_BODY_FMT "; __RC=$?; printf '\\n%s:%%d:\\n' \"$__RC\"\n",
                 cdpre,
                 s->begin_sentinel + 9 /* skip "__BRIDGE_" */,
@@ -3315,7 +3265,6 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
                 fenv, cenv, tz_env, dshim,
                 (int)body_len, body, s->sentinel);
         }
-        if (body != cmd) free(body);
         free(cmd);
         if (wn <= 0 || (size_t)wn >= wrapped_cap) {
             free(wrapped);
@@ -3347,25 +3296,31 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
 
         send_run_started(e, s, created);
 
-        // Raw delivery: the wrapper is one long line and canonical mode would
-        // drop everything past MAX_CANON (1024 on macOS). ICANON comes back
-        // from inside the wrapper (CANON_ON) — flipping it from here before
-        // the shell has consumed the line is unsafe: XNU re-runs the pending
-        // raw bytes through the canonical path (PENDIN) and hits MAX_CANON
-        // again, and Linux likewise over ~4 kB.
-        (void)bridge_pty_set_canon(&s->pty, 0);
+        // Type one `. '<base>.sh'` line (see RUN staging). cmd.exe has no
+        // `.` and gets the wrapper typed; so does a Windows step whose
+        // command could not be staged.
         const char *deliver = wrapped;
         size_t deliver_len = (size_t)wn;
-#ifdef _WIN32
-        // Type a one-line `. '<file>'` instead of the whole wrapper; see
-        // stage_wrapper_file. cmd.exe has no `.`, and failed staging just
-        // leaves the inline wrapper in place.
-        char srcline[MAX_PATH + 8];
-        if (!s->cmd_mode) {
-            int sn = stage_wrapper_file(s, wrapped, (size_t)wn, srcline, sizeof srcline);
-            if (sn > 0) { deliver = srcline; deliver_len = (size_t)sn; }
+        char srcline[RUN_PATH_CAP + 16];
+        if (s->wrapper_path[0]) {
+            int sn = stage_run_wrapper(s, wrapped, (size_t)wn, srcline, sizeof srcline);
+            if (sn < 0) {
+                int err = errno;
+                free(wrapped);
+                char m[160];
+                snprintf(m, sizeof m, "bridge: could not stage the RUN wrapper (%s)\n", strerror(err));
+                send_output_bytes(e, s, (const uint8_t *)m, strlen(m));
+                send_step_done(e, s, /*has_code=*/1, 126, /*timedOut=*/0);
+                run_finish(s);
+                return 0;
+            }
+            deliver = srcline; deliver_len = (size_t)sn;
         }
-#endif
+        // A previous command may have left the tty raw (`stty -icanon`). Fix
+        // it before the shell reads the line, so a stdin reader enters read()
+        // canonical and ^D releases it (Linux latches the mode at read()
+        // entry). Safe now: the typed line is far below MAX_CANON.
+        (void)bridge_pty_set_canon(&s->pty, 1);
         if (bridge_pty_write_all(&s->pty, deliver, deliver_len) != 0) {
             int werr = errno;
             free(wrapped);
@@ -4105,6 +4060,7 @@ static void service_sessions(edge_t *e) {
             send_exit(e, s, code);
             bridge_pty_close(&s->pty);
             s->active = 0;
+            unstage_wrapper_file(s);
         }
     }
 
@@ -5059,6 +5015,7 @@ int bridge_main(int argc, char **argv) {
 #endif
     bridge_policy_load();
     bg_task_reap_old();   // also creates ~/.todoforai/tasks before the jail grants it
+    sweep_run_dir();
     if (g_policy.active && g_policy.broken)
         fprintf(stderr, "policy: %s is UNUSABLE (%s) — denying all paths and shells until fixed\n",
                 g_policy.path, g_policy.err);

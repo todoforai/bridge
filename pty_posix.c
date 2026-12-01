@@ -74,14 +74,11 @@ int bridge_pty_spawn(bridge_pty_t *p, const char *shell, const char *cwd, int no
     t.c_iflag = ICRNL;                      // CR→NL on input; no IXON — a stray ^S must not freeze a run
     t.c_oflag = OPOST | ONLCR;
     t.c_cflag = CREAD | CS8 | B38400;
-    // No ICANON at spawn: canonical mode caps a line at MAX_CANON (1024 on
-    // macOS, 4096 Linux) and silently DROPS the rest with a BEL — the wrapped
-    // RUN (sentinels + env exports + the command) easily exceeds 1 kB, so
-    // every tool install on a Mac never reached the shell and died as
-    // "failed to deliver command to shell". ISIG (^C) works without ICANON;
-    // VEOF/erase only matter for user INPUT, so the RUN wrapper turns ICANON
-    // back on before the command runs (CANON_ON / bridge_pty_set_canon).
-    t.c_lflag = ISIG | IEXTEN;              // control chars raise signals; no line assembly
+    // Canonical mode from the start: VEOF (^D) releases a stdin reader and
+    // erase/kill work for INPUT. ICANON caps a line at MAX_CANON (1024 on
+    // macOS) and drops the rest, so the bridge only ever types short lines:
+    // the ≤256-byte init and a RUN's `. '<file>'` (see RUN staging in main.c).
+    t.c_lflag = ISIG | ICANON | IEXTEN;
     if (!no_echo) t.c_lflag |= ECHO | ECHOE | ECHOK;
 
     // Control characters ISIG/ICANON act on. Conventional values (Linux/macOS
@@ -324,17 +321,9 @@ int bridge_pty_write_all(bridge_pty_t *p, const void *buf, size_t len) {
 // Canonical (line) mode on/off — on the master; Linux and XNU both route
 // TCSETS on a pty master to the shared line discipline.
 //
-// Off while a RUN wrapper is delivered: ICANON caps a line at MAX_CANON
-// (1024 macOS / 4096 Linux) and silently drops the rest, which is how every
-// Mac tool install died. Back on for the command's INPUT so a `read`/`cat`
-// enters its read() under ICANON and VEOF (^D) releases it. That flip is
-// done by the shell itself (`stty icanon`, CANON_ON in main.c): flipping
-// from here is either too early — XNU re-runs pending raw bytes through the
-// canonical path (PENDIN) and MAX_CANON bites again — or too late — a Linux
-// reader that already entered read() in raw mode latched minimum=1 and
-// never returns 0 bytes, so ^D was lost ~1/40 steps under load. `on` here
-// is only the fallback for a missing stty, and is skipped when ISIG/IEXTEN
-// are gone — a program already put the tty in raw mode and owns it.
+// The bridge only turns it back on (before typing a RUN): ICANON is set at
+// spawn, but a previous command may have run `stty -icanon` and left. Skipped
+// when ISIG/IEXTEN are gone too — a program put the tty in raw mode and owns it.
 int bridge_pty_set_canon(bridge_pty_t *p, int on) {
     struct termios t;
     if (tcgetattr(p->master_fd, &t) != 0) return -1;

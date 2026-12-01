@@ -209,7 +209,7 @@ int main(void) {
             } else fprintf(stderr, "[resume] OK: parked one-shot resumed by sessionId, reaped at STEP_DONE\n");
         }
         for (int i = 0; i < g_max_sessions; i++)
-            if (e->sessions[i].active) { bridge_pty_signal(&e->sessions[i].pty, 9); bridge_pty_close(&e->sessions[i].pty); e->sessions[i].active = 0; }
+            { if (e->sessions[i].active) { bridge_pty_signal(&e->sessions[i].pty, 9); bridge_pty_close(&e->sessions[i].pty); e->sessions[i].active = 0; } unstage_wrapper_file(&e->sessions[i]); }
         free(e->sessions); free(e);
     }
 
@@ -227,7 +227,7 @@ int main(void) {
             fails++;
         } else fprintf(stderr, "[full] OK: MAX_SESSIONS error on slot %d\n", g_max_sessions + 1);
         for (int i = 0; i < g_max_sessions; i++)
-            if (e->sessions[i].active) { bridge_pty_signal(&e->sessions[i].pty, 9); bridge_pty_close(&e->sessions[i].pty); e->sessions[i].active = 0; }
+            { if (e->sessions[i].active) { bridge_pty_signal(&e->sessions[i].pty, 9); bridge_pty_close(&e->sessions[i].pty); e->sessions[i].active = 0; } unstage_wrapper_file(&e->sessions[i]); }
         free(e->sessions); free(e);
     }
 

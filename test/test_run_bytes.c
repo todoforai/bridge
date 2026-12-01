@@ -1,13 +1,14 @@
 // RUN command bytes reach the shell exactly as sent (POSIX).
 //
-// The wrapper is typed into a PTY, so before the octal-literal delivery
-// (sh_octal_lit in main.c) the line discipline rewrote the command once the
-// wrapper's `stty icanon` ran: a heredoc's CRLF arrived as LF LF, `\x03`
-// killed the step, `\x04` vanished, and an unterminated quote hung the step
-// until its timeout. Each case feeds a real RUN frame through handle_command
+// Typed into the PTY, the line discipline rewrote a command (a heredoc's CRLF
+// arrived as LF LF, `\x03` killed the step, `\x04` vanished) and an
+// unterminated quote hung the step until its timeout; a 700 KB command froze
+// the bridge for seconds. Every RUN is now sourced from staged files (RUN
+// staging in main.c). Each case feeds a real RUN frame through handle_command
 // and reads the result back from the shell — on dash and on bash.
 //
 // Includes main.c (Noise send shimmed, entry renamed). Build+run: make test-run-bytes
+// Windows (ConPTY + Git Bash): make test-run-bytes-win, run the .exe there.
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE
 #define _GNU_SOURCE
@@ -18,13 +19,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 static char g_out[512 * 1024];
 static size_t g_out_len;
 static int  g_done, g_code;
 static char g_error[256];
-static char g_staged[1024];
-static int  g_unlink_staged;  // test hook: delete the staged file before the shell reads it   // staged command file of the last RUN ("" = typed inline)
+static char g_staged[1024];  // staged base path of the last RUN ("" = none)
+static int  g_unlink_staged;  // test hook: delete the staged command file before the shell reads it
 
 static int test_capture(const char *json, size_t len);
 #define noise_ws_send bridge_test_noise_send
@@ -58,7 +60,7 @@ static int test_capture(const char *json, size_t len) {
     return 0;
 }
 
-static const char *SID = "00000000-0000-4000-8000-000000000000";
+static const char *TEST_SID = "00000000-0000-4000-8000-000000000000";
 
 // One RUN of `cmd` (cmd_len raw bytes) on the persistent session; pumps the
 // loop until step_done or ~10 s. Returns 1 when the step settled.
@@ -69,17 +71,23 @@ static int run_cmd_mode(edge_t *e, const char *cmd, size_t cmd_len, const char *
     b64[bn] = '\0';
     int fn = snprintf(frame, sizeof frame,
         "{\"type\":\"run\",\"sessionId\":\"%s\",\"blockId\":\"rpc-1\",\"cmdB64\":\"%s\","
-        "\"timeoutMs\":10000,\"output\":\"%s\"}", SID, b64, mode);
+        "\"timeoutMs\":10000,\"output\":\"%s\"}", TEST_SID, b64, mode);
     assert(fn > 0 && (size_t)fn <= BRIDGE_MAX_RECV_FRAME);   // fits the advertised maxFrame
     g_out_len = 0; g_done = 0; g_code = -1; g_error[0] = '\0';
     assert(handle_command(e, frame, (size_t)fn) == 0);
-    session_t *s = find_session(e, SID, strlen(SID));
+    session_t *s = find_session(e, TEST_SID, strlen(TEST_SID));
     assert(s);
     snprintf(g_staged, sizeof g_staged, "%s", s->wrapper_path);   // live while the step runs
-    if (g_unlink_staged && g_staged[0]) unlink(g_staged);
+    if (g_unlink_staged && g_staged[0]) {
+        char f[1100]; snprintf(f, sizeof f, "%s.cmd", g_staged); unlink(f);
+    }
     for (int i = 0; i < 500 && !g_done && s->state == SESS_RUNNING; i++) {
+#ifdef _WIN32
+        Sleep(20);
+#else
         struct pollfd pfd = { .fd = bridge_pty_pollfd(&s->pty), .events = POLLIN };
         poll(&pfd, 1, 20);
+#endif
         service_sessions(e);
     }
     g_out[g_out_len] = '\0';
@@ -109,15 +117,18 @@ static int has(const char *needle) { return memmem(g_out, g_out_len, needle, str
 #define RUN(lit) run_cmd(e, lit, sizeof(lit) - 1)
 
 static void suite(edge_t *e) {
-    // od -An -tx1: the exact bytes the command received, as hex.
+    // od -An -tx1, spaces dropped (macOS pads columns): the bytes the command received, as hex.
+#ifndef _WIN32   // Git Bash's bash drops CR before LF in any script it reads
     check("heredoc keeps CRLF",
-          RUN("od -An -tx1 <<'E'\na\r\nb\nE") && g_code == 0 && has("61 0d 0a 62 0a"));
+          RUN("od -An -tx1 <<'E' | tr -d ' \\n'\na\r\nb\nE") && g_code == 0 && has("610d0a620a"));
+#endif
     check("heredoc keeps ^C ^D DEL ^U ^W (no signal, no EOF)",
-          RUN("od -An -tx1 <<'E'\n\x03\x04\x7f\x15\x17\nE") && g_code == 0 && has("03 04 7f 15 17 0a"));
+          RUN("od -An -tx1 <<'E' | tr -d ' \\n'\n\x03\x04\x7f\x15\x17\nE") && g_code == 0 && has("03047f15170a"));
     check("quotes, backslash, percent, $ and UTF-8 pass through",
           RUN("printf '%s\\n' \"it's \\\\ 100% $((6*7)) ő\"") && g_code == 0 && has("it's \\ 100% 42 \xc5\x91"));
     check("command starting with '-' is not an option",
           RUN("-definitely-not-a-cmd 2>/dev/null; echo rc=$?") && has("rc=127"));
+#ifndef _WIN32   // ConPTY wraps output at 80 columns: the hex and line-cap checks are POSIX-only
     // Every byte 0x01-0xff inside a quoted heredoc, compared as hex.
     {
         char cmd[400], want[1100]; size_t n = 0, w = 0;
@@ -126,14 +137,8 @@ static void suite(edge_t *e) {
         n += (size_t)sprintf(cmd + n, "\nE");
         w += (size_t)sprintf(want + w, "0a");
         check("all bytes 0x01-0xff round-trip", run_cmd(e, cmd, n) && g_code == 0 && has(want));
-        // Same bytes through the staged file (command >= STAGE_CMD_MIN).
-        static char padded[STAGE_CMD_MIN + 512];
-        size_t pn = 0;
-        while (pn < STAGE_CMD_MIN) pn += (size_t)sprintf(padded + pn, ": padding to force staging\n");
-        memcpy(padded + pn, cmd, n);
-        check("all bytes 0x01-0xff round-trip (staged file)",
-              run_cmd(e, padded, pn + n) && g_code == 0 && has(want));
     }
+#endif
     check("exit code survives", RUN("echo x; exit 7") && g_code == 7 && has("x"));
     check("set -e stops at the failure", RUN("set -e; false; echo NOT") && g_code == 1 && !has("NOT"));
     check("functions and case", RUN("f(){ case $1 in a) echo hit;; esac; }; f a") && has("hit"));
@@ -155,35 +160,32 @@ static void suite(edge_t *e) {
         while (h < 700 * 1024) h += (size_t)sprintf(huge + h, ": %06zu padding padding padding ő\n", h);
         h += (size_t)sprintf(huge + h, "echo huge-done");
         check("700 KB command (frame > 64 KiB)", run_cmd(e, huge, h) && g_code == 0 && has("huge-done"));
-        check("700 KB command was staged", g_staged[0] != '\0');
-        check("staged command file removed at step end", g_staged[0] && access(g_staged, F_OK) != 0);
+        char f[1100], w[1100];
+        snprintf(f, sizeof f, "%s.cmd", g_staged); snprintf(w, sizeof w, "%s.sh", g_staged);
+        check("staged files removed at step end",
+              g_staged[0] && access(f, F_OK) != 0 && access(w, F_OK) != 0);
+#ifndef _WIN32
+        check("staged under /tmp/todoforai-<uid>/", !strncmp(g_staged, "/tmp/todoforai-", 15));
+        struct stat st;
+        char dir[64]; snprintf(dir, sizeof dir, "/tmp/todoforai-%lu", (unsigned long)getuid());
+        check("staging dir is 0700 and ours",
+              stat(dir, &st) == 0 && (st.st_mode & 0777) == 0700 && st.st_uid == getuid());
+#endif
     }
 
-    // Staging threshold: STAGE_CMD_MIN - 1 bytes is typed, STAGE_CMD_MIN is staged.
-    {
-        static char edge[STAGE_CMD_MIN + 1];
-        for (int len = STAGE_CMD_MIN - 1; len <= STAGE_CMD_MIN; len++) {
-            const char *tail = "\necho edge-done";
-            size_t tl = strlen(tail), pad = (size_t)len - tl;
-            edge[0] = ':'; memset(edge + 1, ' ', pad - 1);
-            memcpy(edge + pad, tail, tl);
-            int ok = run_cmd(e, edge, (size_t)len) && g_code == 0 && has("edge-done");
-            check(len < STAGE_CMD_MIN ? "4095-byte command typed inline" : "4096-byte command staged",
-                  ok && (len < STAGE_CMD_MIN ? g_staged[0] == '\0' : g_staged[0] != '\0'));
-        }
-    }
+    check("short command staged too", RUN("echo tiny") && has("tiny") && g_staged[0]);
 
-    // A staged file that vanished before the shell read it: 126, not a silent 0.
+    // A staged file that vanished before the shell read it: a failure, not a silent 0.
     {
-        static char gone[STAGE_CMD_MIN + 64]; size_t gn = 0;
-        while (gn < STAGE_CMD_MIN) gn += (size_t)sprintf(gone + gn, ": pad\n");
-        gn += (size_t)sprintf(gone + gn, "echo SHOULD-NOT-RUN");
         g_unlink_staged = 1;
-        int ok = run_cmd(e, gone, gn);
+        int ok = RUN("echo SHOULD-NOT-RUN");
         g_unlink_staged = 0;
-        check("unreadable staged command fails with 126", ok && g_code == 126 && !has("SHOULD-NOT-RUN"));
+        check("unreadable staged command fails, wrapper still reports",
+              ok && g_code != 0 && g_code != -1 && !has("SHOULD-NOT-RUN"));
+        check("session usable after that", RUN("echo after") && g_code == 0 && has("after"));
     }
 
+#ifndef _WIN32
     // Line-width cap: the suffix lands right after the kept text, before the
     // PTY's \r\n (after the \r it overwrote the line's start once collapsed).
     {
@@ -198,6 +200,7 @@ static void suite(edge_t *e) {
               run_cmd_mode(e, lc, strlen(lc), "full")
               && g_code == 0 && !has("...[+") && has("mmmmmm\r\n"));
     }
+#endif
 
     // Persistent shell is still healthy after all of the above.
     check("session still usable", RUN("echo alive") && g_code == 0 && has("alive"));
@@ -229,10 +232,14 @@ static void recv_cap(void) {
 int main(void) {
     g_shell = "noise";
     recv_cap();
+#ifdef _WIN32
+    const char *shells[] = { NULL };   // Git Bash, as the bridge resolves it
+#else
     const char *shells[] = { "/bin/sh", "/bin/bash" };
+#endif
     for (size_t i = 0; i < sizeof shells / sizeof *shells; i++) {
-        g_shell = shells[i];
-        if (access(g_shell, X_OK) != 0) { printf("skip [%s] not installed\n", g_shell); continue; }
+        g_shell = shells[i] ? shells[i] : "git-bash";
+        if (shells[i] && access(g_shell, X_OK) != 0) { printf("skip [%s] not installed\n", g_shell); continue; }
         g_max_sessions = 4;
         edge_t *e = calloc(1, sizeof *e);
         assert(e);
@@ -240,11 +247,14 @@ int main(void) {
         assert(e->sessions);
         e->noise.handshake_done = 1;
         session_t *s = &e->sessions[0];
-        assert(bridge_pty_spawn(&s->pty, g_shell, NULL, /*no_echo=*/1) == 0);
+        assert(bridge_pty_spawn(&s->pty, shells[i], NULL, /*no_echo=*/1) == 0);
+        char init[256];   // as handle_command does for a fresh shell
+        size_t in_n = build_init_line(init, sizeof init);
+        assert(in_n == 0 || bridge_pty_write_all(&s->pty, init, in_n) == 0);
         s->active = 1;
         s->state = SESS_IDLE;
         s->one_shot = 0;
-        snprintf(s->session_id, sizeof s->session_id, "%s", SID);
+        snprintf(s->session_id, sizeof s->session_id, "%s", TEST_SID);
         suite(e);
         bridge_pty_close(&s->pty);
         free(e->sessions);
