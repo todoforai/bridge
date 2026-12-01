@@ -100,8 +100,15 @@ int bridge_pty_signal(bridge_pty_t *p, int sig);
 // `code` is exit status (>=0) or -signal (<0).
 int bridge_pty_reap(bridge_pty_t *p, int *code);
 
-// Close PTY and reap child synchronously. Returns exit/signal code (see reap).
+// Close PTY (hangs the shell up) and reap the child WITHOUT blocking: a child
+// still running is queued for bridge_pty_reap_orphans. Returns exit/signal
+// code (see reap), or -SIGHUP when the child was queued.
 int bridge_pty_close(bridge_pty_t *p);
+
+// Reap children queued by bridge_pty_close; call every main-loop tick.
+// SIGKILLs those alive past a short grace (or all, if kill_now). Returns how
+// many are still pending. No-op on Windows.
+size_t bridge_pty_reap_orphans(int kill_now);
 
 // Master fd, suitable for poll()/select(). POSIX-only.
 int bridge_pty_pollfd(const bridge_pty_t *p);

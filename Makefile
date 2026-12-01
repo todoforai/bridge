@@ -162,6 +162,12 @@ test-bg-win: agent_browser_guard.h | build
 	    -o build/test-bg-win.exe test/test_bg.c $(filter-out entry_main.c main.c,$(WIN_SRCS)) \
 	    -lws2_32 -ladvapi32 -luserenv -lshell32 -lole32
 
+# bridge_pty_close must never block the single-threaded event loop.
+.PHONY: test-pty-close
+test-pty-close: | build
+	$(CC) -O0 -g -Wall -Wextra -iquote . -o build/test-pty-close test/test_pty_close.c $(TEST_DEPS) -lutil
+	./build/test-pty-close
+
 # Sentinel-scanner smoke test: spawns a real PTY with echo off, runs a few
 # wrapped commands, asserts the bridge's emit/parse logic matches.
 .PHONY: test-run

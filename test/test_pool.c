@@ -176,6 +176,7 @@ int main(void) {
 
     // Shutdown leaves no children.
     pty_pool_shutdown();
+    { int64_t t = monotonic_ms(); while (bridge_pty_reap_orphans(0) > 0 && monotonic_ms() - t < 2000) { struct pollfd p = { .fd = -1 }; poll(&p, 0, 5); } }
     CHECK(child_count() == base_children, "shutdown reaps all spares (children=%d base=%d)", child_count(), base_children);
     CHECK(g_errors == 0, "no ERROR frames (%d)", g_errors);
 

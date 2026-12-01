@@ -96,7 +96,7 @@ static int pump_until(edge_t *e, int (*pred)(edge_t *), int ms) {
     }
     return pred(e);
 }
-static int no_active(edge_t *e) { return active_sessions(e) == 0; }
+static int no_active(edge_t *e) { return active_sessions(e) == 0 && bridge_pty_reap_orphans(0) == 0; }
 static int parked_any(edge_t *e) {
     for (int i = 0; i < g_max_sessions; i++)
         if (e->sessions[i].active && e->sessions[i].parked) return 1;

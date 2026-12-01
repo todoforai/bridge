@@ -389,19 +389,57 @@ int bridge_pty_reap(bridge_pty_t *p, int *code) {
     return 0;
 }
 
+// Shells bridge_pty_close left running. The master close already hung them up
+// (SIGHUP: bash runs its traps and HUPs its jobs, as before); the reaper SIGKILLs
+// any still alive after PTY_ORPHAN_GRACE_MS. Unreaped, so their pids can't be
+// reused while queued.
+#define PTY_ORPHAN_GRACE_MS 1000
+typedef struct { pid_t pid; long kill_at; } pty_orphan_t;
+static pty_orphan_t *g_orphans;
+static size_t g_orphans_len, g_orphans_cap;
+
+size_t bridge_pty_reap_orphans(int kill_now) {
+    long now = g_orphans_len ? mono_ms() : 0;
+    size_t kept = 0;
+    for (size_t i = 0; i < g_orphans_len; i++) {
+        pty_orphan_t o = g_orphans[i];
+        pid_t r;
+        while ((r = waitpid(o.pid, NULL, WNOHANG)) < 0 && errno == EINTR) {}
+        if (r != 0) continue;                      // reaped (or ECHILD)
+        if (o.kill_at && (kill_now || now >= o.kill_at)) {
+            kill(o.pid, SIGKILL);
+            o.kill_at = 0;                         // killed: just wait for it
+        }
+        g_orphans[kept++] = o;
+    }
+    g_orphans_len = kept;
+    return kept;
+}
+
 int bridge_pty_close(bridge_pty_t *p) {
     if (p->master_fd >= 0) {
         close(p->master_fd);
         p->master_fd = -1;
     }
-    int code = 0;
-    if (p->alive) {
-        int status = 0;
-        waitpid(p->child_pid, &status, 0);
-        p->alive = 0;
-        code = decode_status(status);
+    if (!p->alive) return 0;
+    p->alive = 0;
+    // Never a blocking waitpid: this runs on the bridge's only thread. A shell
+    // that ignored the hangup (or was slow to die after SIGKILL on a loaded
+    // Mac) froze the whole event loop in wait4 until the backend reaped the
+    // socket as silent. An exited shell is reaped here; a live one is queued.
+    int status = 0;
+    pid_t r;
+    while ((r = waitpid(p->child_pid, &status, WNOHANG)) < 0 && errno == EINTR) {}
+    if (r != 0) return r > 0 ? decode_status(status) : 0;
+    if (g_orphans_len == g_orphans_cap) {
+        size_t cap = g_orphans_cap ? g_orphans_cap * 2 : 16;
+        pty_orphan_t *n = realloc(g_orphans, cap * sizeof *n);
+        if (!n) { kill(p->child_pid, SIGKILL); return -SIGHUP; }  // OOM: zombie, never block
+        g_orphans = n;
+        g_orphans_cap = cap;
     }
-    return code;
+    g_orphans[g_orphans_len++] = (pty_orphan_t){ p->child_pid, mono_ms() + PTY_ORPHAN_GRACE_MS };
+    return -SIGHUP;
 }
 
 int bridge_pty_pollfd(const bridge_pty_t *p) {

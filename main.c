@@ -955,8 +955,8 @@ static session_t *evict_lru_idle(edge_t *e) {
     fprintf(stderr, "LRU evict: killing %s (idle %lld ms)\n",
             victim->session_id, (long long)(monotonic_ms() - victim->last_active_ms));
     bridge_pty_signal(&victim->pty, /*SIGKILL=*/9);
-    // Surface EXIT so the backend can drop its mapping. Synchronous close
-    // here (rather than waiting for reap) keeps the slot allocator simple.
+    // Surface EXIT so the backend can drop its mapping. Freeing the slot now
+    // (the close never blocks; the pid is reaped later) keeps the allocator simple.
     send_exit(e, victim, -9);
     bridge_pty_close(&victim->pty);
     victim->active = 0;
@@ -1521,7 +1521,7 @@ static void run_finish(session_t *s) {
     // is the most-recently-used.
     s->last_active_ms = monotonic_ms();
     if (s->one_shot) {
-        // SIGKILL (not "exit\n") to keep bridge_pty_close's waitpid bounded.
+        // SIGKILL (not "exit\n"): the shell must not outlive its one-shot.
         // No EXIT frame: STEP_DONE already settled the promise.
         fprintf(stderr, "PTY auto-close %s (one-shot done)\n", s->session_id);
         bridge_pty_signal(&s->pty, /*SIGKILL=*/9);
@@ -3998,6 +3998,7 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
 // Per-tick: reap, deadline, pause-probe, PTY drain (non-blocking).
 // Idle sessions live forever; slot pressure handled via LRU on the next RUN.
 static void service_sessions(edge_t *e) {
+    bridge_pty_reap_orphans(/*kill_now=*/0);
     int64_t now = monotonic_ms();
 
     // Reap exited shells; if a step was in flight, surface STEP_DONE first
@@ -5245,6 +5246,7 @@ done:
         unstage_wrapper_file(&e->sessions[i]);
     }
     pty_pool_shutdown();
+    bridge_pty_reap_orphans(/*kill_now=*/1);   // no shell outlives the bridge
     adb_relay_close_all(&e->adb);
     preview_ws_close_all(&e->preview_ws);
     shell_relay_close_all(&e->shell);

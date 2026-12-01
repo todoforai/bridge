@@ -644,6 +644,8 @@ int bridge_pty_close(bridge_pty_t *p) {
     return code;
 }
 
+size_t bridge_pty_reap_orphans(int kill_now) { (void)kill_now; return 0; }  // close() never queues
+
 int bridge_pty_pollfd(const bridge_pty_t *p) {
     (void)p;
     return -1;  // Not meaningful on Windows; main loop drives via poll().
