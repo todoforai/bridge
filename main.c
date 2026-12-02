@@ -1765,17 +1765,21 @@ static void send_task_list(edge_t *e, const char *rid, size_t rid_len) {
         jfield_str(buf, sizeof buf, &u, "type", "task_list", -1, 0) < 0 ||
         (rid_len && jfield_str(buf, sizeof buf, &u, "requestId", rid, (long)rid_len, 1) < 0) ||
         json_emit_raw(buf, sizeof buf, &u, ",\"tasks\":[", 10) < 0) return;
-    int first = 1;
+    int first = 1, left = bg_count(e);
     for (int i = 0; i < g_max_sessions; i++) {
         session_t *s = &e->sessions[i];
         if (!s->active || !s->bg) continue;
-        uint8_t prompt[PROMPT_TAIL_CAP];
-        size_t pl = s->bg_awaiting ? bg_prompt_tail(e, s, prompt) : 0;
         if ((!first && json_emit_raw(buf, sizeof buf, &u, ",", 1) < 0) ||
             emit_bg_common(buf, sizeof buf, &u, "task", s) < 0 ||
-            jfield_raw(buf, sizeof buf, &u, "awaitingInput", s->bg_awaiting ? "true" : "false", 1) < 0 ||
-            (pl > 0 && jfield_str(buf, sizeof buf, &u, "prompt", (const char *)prompt, (long)pl, 1) < 0) ||
-            json_emit_raw(buf, sizeof buf, &u, "}", 1) < 0) goto overflow;
+            jfield_raw(buf, sizeof buf, &u, "awaitingInput", s->bg_awaiting ? "true" : "false", 1) < 0) goto overflow;
+        left--;
+        // The prompt is an extra, on request only (not in the reconnect list),
+        // and never at the cost of a later task's entry: absent ⇒ "exited".
+        uint8_t prompt[PROMPT_TAIL_CAP];
+        size_t pl = rid_len && s->bg_awaiting ? bg_prompt_tail(e, s, prompt) : 0;
+        if (pl > 0 && u + 6 * pl + 16 + (size_t)left * 512 < sizeof buf &&
+            jfield_str(buf, sizeof buf, &u, "prompt", (const char *)prompt, (long)pl, 1) < 0) goto overflow;
+        if (json_emit_raw(buf, sizeof buf, &u, "}", 1) < 0) goto overflow;
         first = 0;
     }
     if (json_emit_raw(buf, sizeof buf, &u, "]}", 2) < 0) goto overflow;
