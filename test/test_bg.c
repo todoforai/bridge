@@ -190,6 +190,19 @@ int main(void) {
     pump_until(e, no_active, 3000);
     fprintf(stderr, "[input] done\n");
 
+#ifndef _WIN32
+    // 2b. A silent poll-sleeper behind a prompt-shaped line ("step: ") that wakes
+    // on a timer between sleeps: one wait reported, not one per sleep.
+    reset();
+    send_run(e, "printf 'step: '; python3 -c 'import select,time\nfor i in range(7):\n select.select([],[],[],0.7); t=time.time()\n while time.time()-t<0.4: pass'; echo ok",
+             ",\"background\":true");
+    CHECK(pump_until(e, state_on, 6000), "[flap] no task_state awaitingInput:true");
+    CHECK(pump_until(e, exited, 12000), "[flap] no task_exit");
+    CHECK(g_state_on == 1, "[flap] wait reported %d times for one silent line", g_state_on);
+    pump_until(e, no_active, 3000);
+    fprintf(stderr, "[flap] done\n");
+#endif
+
     // 3. backgroundOnPark: the deadline converts the step in place.
     // Foreground output goes to STEP_OUTPUT only; TASK_EXIT sends only the
     // continuation from the handoff offset on, while .output holds the whole log.

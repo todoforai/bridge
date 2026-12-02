@@ -429,6 +429,7 @@ typedef struct {
     int       bg_on_park;       // RUN asked: park ⇒ become a task, not STEP_AWAITING_INPUT
     struct bg_exit_sink *bg_sink; // set only while send_task_exit replays the log: OUTPUT bytes land here
     int       bg_awaiting;      // last awaitingInput reported (TASK_STATE)
+    int64_t   bg_await_mark_ms; // last_active_ms when awaiting was reported: only PTY I/O after it ends the wait
     int       bg_killed;        // TASK_KILL received
     int64_t   bg_kill_at_ms;    // SIGKILL deadline after the ^C of a TASK_KILL; 0 = none
     int64_t   bg_started_wall;  // epoch ms, startedAt
@@ -1490,6 +1491,11 @@ static void park_flush(edge_t *e, session_t *s) {
     ob_finish(e, s);
 }
 
+static void bg_set_awaiting(session_t *s, int awaiting) {
+    s->bg_awaiting = awaiting;
+    s->bg_await_mark_ms = s->last_active_ms;
+}
+
 static int bg_handoff(edge_t *e, session_t *s, const char *reason, int password_prompt);
 
 static void park_step(edge_t *e, session_t *s, int password_prompt, const char *reason) {
@@ -1626,7 +1632,7 @@ static int bg_handoff(edge_t *e, session_t *s, const char *reason, int password_
     s->bg = 1;
     s->parked = 0;
     s->deadline_ms = 0;          // a task lives until it exits or TASK_KILL
-    s->bg_awaiting = awaiting;
+    bg_set_awaiting(s, awaiting);
     s->bg_in_poll_ms = 0;
     ob_reset(&s->ob);
     // The step's routing is over: late frames must not carry its blockId.
@@ -1646,7 +1652,7 @@ static void send_task_state(edge_t *e, session_t *s, int awaiting) {
         (wl > 0 && jfield_str(buf, sizeof buf, &u, "stdinWaiter", waiter, (long)wl, 1) < 0) ||
         json_emit_raw(buf, sizeof buf, &u, "}", 1) < 0) return;
     send_json(e, buf, u);
-    s->bg_awaiting = awaiting;
+    bg_set_awaiting(s, awaiting);
 }
 
 // Trim an incomplete trailing UTF-8 sequence at b[0..n) (possible when a cut
@@ -4122,7 +4128,11 @@ static void service_sessions(edge_t *e) {
         if (blocked == 2 && (now - s->last_active_ms < OPAQUE_QUIET_MS || !tail)) blocked = 0;
         if (!blocked) {
             s->pause_consec_ticks = 0;
-            if (s->bg && s->bg_awaiting) send_task_state(e, s, 0);
+            // A reported wait ends only when the PTY saw output or input since:
+            // a sleeper the probe can't see into (poll/select, result 2) reads
+            // as not blocked whenever a timer wakes it, and dropping the wait
+            // on that re-reported the same silent line every second.
+            if (s->bg && s->bg_awaiting && s->last_active_ms != s->bg_await_mark_ms) send_task_state(e, s, 0);
             continue;
         }
         if (++s->pause_consec_ticks != PAUSE_CONFIRM_TICKS) continue;
