@@ -4009,6 +4009,11 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
 
 // Per-tick: reap, deadline, pause-probe, PTY drain (non-blocking).
 // Idle sessions live forever; slot pressure handled via LRU on the next RUN.
+static int pty_has_unread(session_t *s) {
+    struct pollfd p = { .fd = bridge_pty_pollfd(&s->pty), .events = POLLIN };
+    return p.fd >= 0 && poll(&p, 1, 0) > 0 && (p.revents & POLLIN);
+}
+
 static void service_sessions(edge_t *e) {
     bridge_pty_reap_orphans(/*kill_now=*/0);
     int64_t now = monotonic_ms();
@@ -4077,6 +4082,10 @@ static void service_sessions(edge_t *e) {
         session_t *s = &e->sessions[i];
         if (!s->active || s->state != SESS_RUNNING || s->deadline_ms == 0) continue;
         if (now < s->deadline_ms) continue;
+        // Unread output first: it may hold the sentinel of a command that
+        // finished in time (e.g. while a reconnect held the drain back). The
+        // drain below settles it; if it doesn't, the next tick parks/settles.
+        if (pty_has_unread(s)) continue;
         // ...unless the RUN declared itself non-interactive: nothing can be
         // typed, so a park would strand the step instead of reporting it.
         // Settle it; one-shot sessions are torn down by run_finish().
@@ -4182,6 +4191,20 @@ static void service_sessions(edge_t *e) {
         if (!s->active || s->obuf_len == 0) continue;
         if (after_drain - s->obuf_since_ms >= OUT_FLUSH_MS) flush_output(e, s);
     }
+}
+
+// The backend can receive frames: this connection is authenticated and open.
+static int link_up(const edge_t *e) { return e->auth_confirmed && !e->ws.closed; }
+
+// Sessions are serviced only over a live link. A reconnect has a window
+// (TCP + Noise handshake + auth) where send_json drops every frame; a step
+// that settled in it (a tfa-* CLI dying with its relay stream does, at once)
+// lost its STEP_DONE while run_finish closed the shell, and the agent waited
+// out the whole api_call timeout on a command that was long gone. Until the
+// link is up the PTY bytes stay in the kernel buffer, exactly as they do while
+// the reconnect loop sleeps.
+static void service_sessions_linked(edge_t *e) {
+    if (link_up(e)) service_sessions(e);
 }
 
 static void on_ws_msg(uint8_t op, const uint8_t *data, size_t len, void *ctx) {
@@ -4352,8 +4375,9 @@ static int run(edge_t *e, const char *device_id, const char *device_secret,
 #endif
         // Poll the PTY of every running session. The session index is recovered
         // from the fd in service_sessions (it reads all active sessions anyway),
-        // so we only need the wakeup here — no per-fd bookkeeping.
-        for (int i = 0; i < g_max_sessions; i++) {
+        // so we only need the wakeup here — no per-fd bookkeeping. Not before
+        // the link is up: nothing drains them then, so they would spin the loop.
+        for (int i = 0; link_up(e) && i < g_max_sessions; i++) {
             session_t *s = &e->sessions[i];
             if (s->active && s->state == SESS_RUNNING) {
                 int fd = bridge_pty_pollfd(&s->pty);
@@ -4449,7 +4473,7 @@ static int run(edge_t *e, const char *device_id, const char *device_secret,
             e->identity_sent = 1;
             if (!e->mayfly) send_keep_awake_state(e);
         }
-        service_sessions(e);
+        service_sessions_linked(e);
         service_keep_awake(e);
         pty_pool_service(monotonic_ms());
         // Forward anything the off-loop workers produced (tool scan results,

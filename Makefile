@@ -318,6 +318,16 @@ test-oneshot-leak: | build
 	    $(DAEMON_TEST_DEPS) $(CORE)/noise/noise.c $(CORE)/noise/vendor/monocypher.c -lutil -lpthread
 	./build/test-oneshot-leak
 
+# Re-link: a step that settles while a reconnect is still handshaking keeps
+# its STEP_DONE until the link is up (it used to be dropped unsent).
+.PHONY: test-relink
+test-relink: | build
+	$(CC) -O0 -g -Wall -Wextra -iquote . -I$(CORE)/noise -I$(CORE)/cli -I$(CORE)/login \
+	    -DBRIDGE_VERSION='"test"' -o build/test-relink \
+	    test/test_relink.c noise_ws.c identity.c identity_server.c cdp_local.c adb_relay.c shell_relay.c shell_cli.c $(WEBFETCH_SRCS) file_server.c subcmd.c tools.c json.c ws.c preview.c preview_ws.c jobs.c update.c cloud_ssh.c keep_awake.c \
+	    $(DAEMON_TEST_DEPS) $(CORE)/noise/noise.c $(CORE)/noise/vendor/monocypher.c -lutil -lpthread
+	./build/test-relink
+
 # Auto-update gating: only a supervised release build steps forward to a newer
 # release. Built twice — the "a dev build never auto-updates" rule depends on
 # the version baked in, so the test reads its own BRIDGE_VERSION and asserts
