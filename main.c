@@ -1739,6 +1739,23 @@ static session_t *find_task(edge_t *e, long pid) {
     return NULL;
 }
 
+// What a waiting task left on screen: the end of its output (≤ PROMPT_TAIL_CAP),
+// whole lines and whole UTF-8 characters, token scrubbed. Travels only in the
+// TASK_LIST reply — asked live by the UI, never stored and never shown to the agent.
+static size_t bg_prompt_tail(edge_t *e, const session_t *s, uint8_t *out) {
+    size_t n = s->otail_len, i = 0;
+    memcpy(out, s->otail, n);
+    if (n == sizeof s->otail) {                       // full ⇒ the first line may be cut
+        const uint8_t *nl = memchr(out, '\n', n);
+        if (nl) i = (size_t)(nl - out) + 1;
+        while (i < n && (out[i] & 0xC0) == 0x80) i++;
+    }
+    n = i + utf8_trim_end(out + i, n - i);
+    memmove(out, out + i, n - i);
+    redact_token(e, out, n - i);
+    return n - i;
+}
+
 // TASK_LIST: every live task (paths are derivable from pid and were sent in
 // STEP_BACKGROUND). Sent after each (re)connect and on request, so the
 // backend can close registry rows whose TASK_EXIT it never got.
@@ -1752,9 +1769,12 @@ static void send_task_list(edge_t *e, const char *rid, size_t rid_len) {
     for (int i = 0; i < g_max_sessions; i++) {
         session_t *s = &e->sessions[i];
         if (!s->active || !s->bg) continue;
+        uint8_t prompt[PROMPT_TAIL_CAP];
+        size_t pl = s->bg_awaiting ? bg_prompt_tail(e, s, prompt) : 0;
         if ((!first && json_emit_raw(buf, sizeof buf, &u, ",", 1) < 0) ||
             emit_bg_common(buf, sizeof buf, &u, "task", s) < 0 ||
             jfield_raw(buf, sizeof buf, &u, "awaitingInput", s->bg_awaiting ? "true" : "false", 1) < 0 ||
+            (pl > 0 && jfield_str(buf, sizeof buf, &u, "prompt", (const char *)prompt, (long)pl, 1) < 0) ||
             json_emit_raw(buf, sizeof buf, &u, "}", 1) < 0) goto overflow;
         first = 0;
     }

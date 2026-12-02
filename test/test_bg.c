@@ -192,11 +192,15 @@ int main(void) {
 
 #ifndef _WIN32
     // 2b. A silent poll-sleeper behind a prompt-shaped line ("step: ") that wakes
-    // on a timer between sleeps: one wait reported, not one per sleep.
+    // on a timer between sleeps: one wait reported, not one per sleep; and the
+    // line it waits behind rides TASK_LIST (for the UI), not TASK_STATE.
     reset();
     send_run(e, "printf 'step: '; python3 -c 'import select,time\nfor i in range(7):\n select.select([],[],[],0.7); t=time.time()\n while time.time()-t<0.4: pass'; echo ok",
              ",\"background\":true");
     CHECK(pump_until(e, state_on, 6000), "[flap] no task_state awaitingInput:true");
+    char fl[64]; int fn = snprintf(fl, sizeof fl, "{\"type\":\"task_list\",\"requestId\":\"r0\"}");
+    handle_command(e, fl, (size_t)fn);
+    CHECK(strstr(g_list_json, "\"prompt\":\"step: \""), "[flap] task_list without the prompt: %s", g_list_json);
     CHECK(pump_until(e, exited, 12000), "[flap] no task_exit");
     CHECK(g_state_on == 1, "[flap] wait reported %d times for one silent line", g_state_on);
     pump_until(e, no_active, 3000);
