@@ -3495,6 +3495,12 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
         s->last_active_ms = monotonic_ms();
         // Stamp AFTER write_all (see RUN handler comment above).
         s->last_input_ms = s->last_active_ms;
+        // A waiting task: typed input answers it (the probe reports the next
+        // question anew); a peek wrote nothing, so the wait stands.
+        if (s->bg && s->bg_awaiting) {
+            if (dec_len > 0) send_task_state(e, s, 0);
+            else s->bg_await_mark_ms = s->last_active_ms;
+        }
         // Input consumes the prompt: process leaves n_tty_read on the next
         // tick anyway, but reset the counter eagerly to avoid a stale tick
         // re-confirming on the same blocked-read. The step is live again —
