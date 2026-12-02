@@ -517,6 +517,9 @@ static int output_tail_is_prompt(const session_t *s) {
 // command longer than ~0.5s — `npm install` was Ctrl-C'd during registry
 // fetches and reported as "stopped at an interactive prompt".
 #define OPAQUE_QUIET_MS      2000
+// A background task's wait wakes the agent (a turn, not a pill): the weak
+// signal needs longer silence there. A REPL asking still shows up in seconds.
+#define BG_OPAQUE_QUIET_MS   8000
 // Shell function prepended to every POSIX RUN: `sudo` → `sudo -A` so the
 // password prompt goes through $SUDO_ASKPASS (a plain tty read the probe
 // sees in one tick) instead of sudo's own opaque /dev/tty read. Only when
@@ -4155,7 +4158,7 @@ static void service_sessions(edge_t *e) {
         // RUN's PTY starts with ECHO off, so the probe's echo-off password
         // signal can never fire here — the prompt text itself is the tell.
         int tail = output_tail_is_prompt(s);
-        if (blocked == 2 && (now - s->last_active_ms < OPAQUE_QUIET_MS || !tail)) blocked = 0;
+        if (blocked == 2 && (now - s->last_active_ms < (s->bg ? BG_OPAQUE_QUIET_MS : OPAQUE_QUIET_MS) || !tail)) blocked = 0;
         if (!blocked) {
             s->pause_consec_ticks = 0;
             // A reported wait ends only when the PTY saw output or input since:

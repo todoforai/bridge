@@ -558,11 +558,24 @@ static int proc_is_opaque_sleeping(pid_t pid) {
 }
 
 static void proc_wchan(pid_t pid, char *out, size_t cap);
+// fd `n` of pid is a terminal (/dev/pts/* or /dev/tty).
+static int proc_fd_is_tty(pid_t pid, int n) {
+    char path[64], target[64];
+    snprintf(path, sizeof(path), "/proc/%d/fd/%d", (int)pid, n);
+    ssize_t tn = readlink(path, target, sizeof(target) - 1);
+    if (tn <= 0) return 0;
+    target[tn] = '\0';
+    return strncmp(target, "/dev/pts/", 9) == 0 || strcmp(target, "/dev/tty") == 0;
+}
+
 // Sleeping in a readiness wait (see sys_is_poll_wait): syscall number when
 // /proc/<pid>/syscall is readable (we are an ancestor under ptrace_scope=1),
 // else the wchan symbol. Returns 1 = weak candidate, never authoritative.
+// A REPL prints its prompt to the terminal and waits on it: stdin AND stdout
+// are the tty. A step of `make t >t.log` sleeping in poll() whose stdout goes
+// to a file is asking nobody, whatever the last screen line looks like.
 static int proc_is_poll_waiting(pid_t pid) {
-    if (proc_state(pid) != 'S') return 0;
+    if (proc_state(pid) != 'S' || !proc_fd_is_tty(pid, 0) || !proc_fd_is_tty(pid, 1)) return 0;
     char path[64];
     snprintf(path, sizeof(path), "/proc/%d/syscall", (int)pid);
     int fd = open(path, O_RDONLY | O_CLOEXEC);
