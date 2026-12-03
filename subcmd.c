@@ -23,6 +23,12 @@ const char *USAGE_MAIN = "";
 
 int bridge_select_profile(const char *profile, const char *host) {
     if (!profile && login_is_local_host(host)) profile = "dev";
+    // The env profile comes from an enclosing bridge on ITS backend; an explicit
+    // --host may be another backend, so only honour it when no host is given.
+    if (!profile && !host) {
+        const char *env = getenv("TODOFORAI_PROFILE");
+        if (env && env[0]) profile = env;
+    }
     return profile ? login_set_profile(profile) : 0;
 }
 
@@ -229,22 +235,26 @@ int cmd_enroll(int argc, char **argv) {
     long ttl_sec = 300;
     const char *host    = NULL;
     const char *port_s  = NULL;
+    const char *profile = NULL;
     ko_longopt_t longopts[] = {
         { "help",          ko_no_argument,       'h' },
         { "ttl",           ko_required_argument, 'T' },
         { "host",          ko_required_argument, 'H' },
         { "port",          ko_required_argument, 'p' },
+        { "profile",       ko_required_argument, 'P' },
         { 0, 0, 0 }
     };
     ketopt_t opt = KETOPT_INIT;
     int c;
-    while ((c = ketopt(&opt, argc, argv, 1, "hT:H:p:", longopts)) >= 0) {
+    while ((c = ketopt(&opt, argc, argv, 1, "hT:H:p:P:", longopts)) >= 0) {
         if      (c == 'h') { cli_usage(stdout, "todoforai-bridge", USAGE); return 0; }
         else if (c == 'T') ttl_sec = atol(opt.arg);
         else if (c == 'H') host = opt.arg;
         else if (c == 'p') port_s = opt.arg;
+        else if (c == 'P') profile = opt.arg;
         else cli_parse_error("todoforai-bridge", USAGE, argc, argv, &opt, c);
     }
+    if (bridge_select_profile(profile, host) < 0) return 2;
 
     // Only a logged-in bridge can mint enrollment tokens.
     login_credentials_t creds;

@@ -3156,7 +3156,7 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
         // as the per-todo agent-browser session so parallel todos get isolated
         // sockets. Unlike fenv/cenv these keep the old "absent ⇒ leave whatever
         // the persistent shell has" behaviour.
-        char idenv[4 * (BLOCK_ID_CAP + 48) + MODEL_ID_CAP + 96];
+        char idenv[5 * (BLOCK_ID_CAP + 48) + MODEL_ID_CAP + 256 + sizeof e->api_url];
         char bridge_port[8] = "";
         if (e->shell.port) snprintf(bridge_port, sizeof bridge_port, "%u", (unsigned)e->shell.port);
         char cdpl_port[8] = "";
@@ -3181,6 +3181,18 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
             ID_APPEND("TODOFORAI_BRIDGE_PORT", bridge_port);
             // agent-browser guard: try the loopback CDP path here (cdp_local.h).
             ID_APPEND("TODOFORAI_CDP_LOCAL_PORT", cdpl_port);
+            // Tell child CLIs (tfa-cli, todoforai-bridge whoami, @shared/credentials)
+            // which device and credential profile this bridge runs as so multi-profile
+            // machines never fall back to the default profile in credentials.json.
+            // TODOFORAI_API_URL scopes both (and the env token) to this backend,
+            // so a child targeting another backend ignores them.
+            ID_APPEND("TODOFORAI_API_URL", e->api_url);
+            if (!e->mayfly) {
+                if (e->device_id && is_valid_id(e->device_id, strlen(e->device_id)))
+                    ID_APPEND("TODOFORAI_DEVICE_ID", e->device_id);
+                const char *pf = login_get_profile();
+                if (pf && pf[0] && strcmp(pf, "default") != 0) ID_APPEND("TODOFORAI_PROFILE", pf);
+            }
             #undef ID_APPEND
         }
 
@@ -4938,6 +4950,9 @@ int bridge_main(int argc, char **argv) {
         "TODOFORAI_MAYFLY_TOKEN", "TODOFORAI_MAYFLY_API_KEY", "TODOFORAI_API_TOKEN",
         "TODO4AI_MAYFLY_TOKEN",   "TODO4AI_MAYFLY_API_KEY",   "TODO4AI_API_TOKEN",
         "NODE_CHANNEL_FD",        "NODE_CHANNEL_SERIALIZATION_MODE",
+        // An enclosing bridge's identity: never inherit it (a mayfly must not
+        // look like the host device; the daemon picks its profile from flags).
+        "TODOFORAI_PROFILE",      "TODOFORAI_DEVICE_ID",
     };
     for (size_t i = 0; i < sizeof scrub_env / sizeof *scrub_env; i++) {
 #ifdef _WIN32

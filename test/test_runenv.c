@@ -66,7 +66,8 @@ static int test_capture(const char *json, size_t len) {
 static void run_step(edge_t *e, const char *session_id, const char *extra) {
     static const char *CMD =
         "echo \"T=[$TODOFORAI_TODO_ID] G=[$TODOFORAI_GROUP_ID] P=[$TODOFORAI_PROJECT_ID] A=[$AGENT_BROWSER_SESSION]"
-        " M=[$TODOFORAI_MESSAGE_ID] B=[$TODOFORAI_BLOCK_ID] F=[$TODOFORAI_FRONTEND_ID] MODEL=[$TODOFORAI_MODEL_ID] TZ=[$TODOFORAI_TIMEZONE]\"";
+        " M=[$TODOFORAI_MESSAGE_ID] B=[$TODOFORAI_BLOCK_ID] F=[$TODOFORAI_FRONTEND_ID] MODEL=[$TODOFORAI_MODEL_ID] TZ=[$TODOFORAI_TIMEZONE]"
+        " DEV=[$TODOFORAI_DEVICE_ID] PROF=[$TODOFORAI_PROFILE]\"";
     char cmd_b64[512];
     size_t bn = b64_encode((const uint8_t *)CMD, strlen(CMD), cmd_b64, sizeof cmd_b64);
     assert(bn > 0);
@@ -223,6 +224,48 @@ int main(void) {
     assert(g_done && !g_error[0]);
     expect("recycled slot is clean", "M=[] B=[]");
     ok("a recycled session slot starts with no chat ids");
+
+    // ── Bridge device id + credential profile exported into PTY ──
+    assert(login_set_profile("six") == 0);
+    e->device_id = "b703e632-c5c4-462c-a16e-f7639b663d9f";
+    e->mayfly = 0;
+    const char *SID2 = "00000000-0000-4000-8000-000000000002";
+    session_t *s2 = &e->sessions[1];
+    assert(bridge_pty_spawn(&s2->pty, "/bin/sh", NULL, /*no_echo=*/1) == 0);
+    s2->active = 1; s2->state = SESS_IDLE; s2->one_shot = 0;
+    snprintf(s2->session_id, sizeof s2->session_id, "%s", SID2);
+    run_step(e, SID2, "");
+    expect("device id exported", "DEV=[b703e632-c5c4-462c-a16e-f7639b663d9f]");
+    expect("profile exported", "PROF=[six]");
+    ok("device id and profile are exported into non-mayfly PTY");
+
+    // ── Mayfly sessions must NOT export host device id or profile ──
+    unsetenv("TODOFORAI_DEVICE_ID");
+    unsetenv("TODOFORAI_PROFILE");
+    e->mayfly = 1;
+    const char *SID3 = "00000000-0000-4000-8000-000000000003";
+    session_t *s3 = &e->sessions[2];
+    assert(bridge_pty_spawn(&s3->pty, "/bin/sh", NULL, /*no_echo=*/1) == 0);
+    s3->active = 1; s3->state = SESS_IDLE; s3->one_shot = 0;
+    snprintf(s3->session_id, sizeof s3->session_id, "%s", SID3);
+    run_step(e, SID3, "");
+    expect("mayfly omits device id", "DEV=[]");
+    expect("mayfly omits profile", "PROF=[]");
+    ok("mayfly PTY omits host device id and profile");
+    e->mayfly = 0;
+
+    // ── bridge_select_profile precedence: --profile > local --host > TODOFORAI_PROFILE > default ──
+    assert(login_set_profile(NULL) == 0);
+    setenv("TODOFORAI_PROFILE", "six", 1);
+    assert(bridge_select_profile(NULL, NULL) == 0 && strcmp(login_get_profile(), "six") == 0);
+    assert(bridge_select_profile(NULL, "localhost") == 0 && strcmp(login_get_profile(), "dev") == 0);
+    assert(bridge_select_profile("explicit", "localhost") == 0 && strcmp(login_get_profile(), "explicit") == 0);
+    assert(login_set_profile(NULL) == 0);
+    assert(bridge_select_profile(NULL, "staging.example.com") == 0 && strcmp(login_get_profile(), "default") == 0);
+    unsetenv("TODOFORAI_PROFILE");
+    assert(login_set_profile(NULL) == 0);
+    assert(bridge_select_profile(NULL, NULL) == 0 && strcmp(login_get_profile(), "default") == 0);
+    ok("bridge_select_profile respects TODOFORAI_PROFILE with right precedence");
 
     if (g_fails) { fprintf(stderr, "\n%d check(s) failed\n", g_fails); return 1; }
     printf("\nall run-env tests passed\n");
