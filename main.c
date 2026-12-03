@@ -396,8 +396,9 @@ typedef struct {
     size_t  otail_len;
     // LRU key for idle-session eviction. SESS_RUNNING is never evicted.
     int64_t last_active_ms;
-    // Awaiting-input probe: poll wchan every PAUSE_POLL_MS, fire after
-    // PAUSE_CONFIRM_TICKS consecutive `blocked` ticks. Resumption resets implicitly.
+    // Awaiting-input probe: poll wchan every PAUSE_POLL_MS (BG_PAUSE_POLL_MS
+    // once in the background), fire after PAUSE_CONFIRM_TICKS consecutive
+    // `blocked` ticks. Resumption resets implicitly.
     int64_t last_pause_poll_ms;
     int     pause_consec_ticks;
     // Step handed back to the backend (STEP_AWAITING_INPUT sent) while the
@@ -505,6 +506,10 @@ static int output_tail_is_prompt(const session_t *s) {
 // 2 ticks × 250 ms ⇒ ~250-500 ms latency, FP rate ~1-2%.
 #define PAUSE_POLL_MS        250
 #define PAUSE_CONFIRM_TICKS  2
+// A background task is probed on every 4th tick: nobody is watching it live
+// (its wait wakes the agent, seconds either way), and tasks pile up — each
+// probe is a handful of /proc reads for as long as the task lives.
+#define BG_PAUSE_POLL_MS     1000
 // Grace after write covers the ldisc drain (~tens of ms on Linux n_tty);
 // stays well below PAUSE_POLL_MS*PAUSE_CONFIRM_TICKS so prompt latency is unaffected.
 #define INPUT_GRACE_MS       500
@@ -4165,7 +4170,7 @@ static void service_sessions(edge_t *e) {
     for (int i = 0; probe_tick && i < g_max_sessions; i++) {
         session_t *s = &e->sessions[i];
         if (!s->active || s->state != SESS_RUNNING || s->parked || s->no_input) continue;
-        if (now - s->last_pause_poll_ms < PAUSE_POLL_MS) continue;
+        if (now - s->last_pause_poll_ms < (s->bg ? BG_PAUSE_POLL_MS : PAUSE_POLL_MS)) continue;
         s->last_pause_poll_ms = now;
 
         // Skip during ldisc-drain after large writes (multi-MB base64) —
