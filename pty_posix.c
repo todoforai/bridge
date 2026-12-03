@@ -518,11 +518,14 @@ static int proc_wchan_is_tty_read(pid_t pid) {
     return (strstr(buf, "n_tty_read") != NULL) || (strstr(buf, "tty_read") != NULL);
 }
 
-// Read field 3 (state char) of /proc/<pid>/stat. World-readable even for
-// setuid processes (unlike `syscall`/`wchan`/`fd/*` which are ptrace-gated).
-// 'S' = sleeping interruptible (typical tty read), 'D' = uninterruptible
+// Fields 3-5 of /proc/<pid>/stat. World-readable even for setuid processes
+// (unlike `syscall`/`wchan`/`fd/*` which are ptrace-gated). The `comm` field
+// (#2) may contain spaces and parens, so parsing anchors on the last ')'.
+// state: 'S' = sleeping interruptible (typical tty read), 'D' = uninterruptible
 // (disk I/O), 'R' = running, 'Z'/'T'/'X' = zombie/stopped/dead.
-static char proc_state(pid_t pid) {
+typedef struct { pid_t pid, ppid, pgrp; char state; } proc_ent_t;
+
+static int proc_stat(pid_t pid, proc_ent_t *out) {
     char path[64];
     snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
     int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -534,7 +537,48 @@ static char proc_state(pid_t pid) {
     sb[n] = '\0';
     char *rp = strrchr(sb, ')');
     if (!rp || rp[1] != ' ') return 0;
-    return rp[2];
+    int ppid, pgrp;
+    if (sscanf(rp + 2, "%c %d %d", &out->state, &ppid, &pgrp) != 3) return 0;
+    out->pid = pid; out->ppid = (pid_t)ppid; out->pgrp = (pid_t)pgrp;
+    return 1;
+}
+
+static char proc_state(pid_t pid) {
+    proc_ent_t e;
+    return proc_stat(pid, &e) ? e.state : 0;
+}
+
+// Every process, from one /proc pass (an open+read per process: ~850 on a
+// desktop). The probes of one loop tick share a pass (bridge_pty_probe_share):
+// taken per session it made 16 idle background tasks keep the loop at 90% CPU,
+// every RPC late. Only who is in which pgrp comes from here; whether a member
+// is blocked is always read live.
+static struct { proc_ent_t *v; int n, cap; int shared, fresh; } g_procs;
+
+static int procs_scan(void) {
+    DIR *d = opendir("/proc");
+    if (!d) return 0;
+    g_procs.n = 0;
+    g_procs.fresh = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        if (g_procs.n == g_procs.cap) {
+            int cap = g_procs.cap ? g_procs.cap * 2 : 1024;
+            proc_ent_t *v = realloc(g_procs.v, (size_t)cap * sizeof *v);
+            if (!v) { closedir(d); g_procs.n = 0; return 0; }   // never a partial table
+            g_procs.v = v; g_procs.cap = cap;
+        }
+        if (proc_stat((pid_t)atoi(e->d_name), &g_procs.v[g_procs.n])) g_procs.n++;
+    }
+    closedir(d);
+    g_procs.fresh = 1;
+    return 1;
+}
+
+// The table to read: the pass's shared one if it was already taken, else a new scan.
+static int procs_table(void) {
+    return (g_procs.shared && g_procs.fresh) || procs_scan();
 }
 
 // Last-resort fallback for ptrace-opaque setuid processes (sudo, ssh, su,
@@ -601,44 +645,6 @@ static int proc_is_blocked_on_tty(pid_t pid) {
     if (proc_syscall_is_tty_read(pid) || proc_wchan_is_tty_read(pid)) return 1;
     if (proc_is_poll_waiting(pid)) return 2;
     return proc_is_opaque_sleeping(pid) ? 2 : 0;
-}
-
-// Read field 5 (pgrp) of /proc/<pid>/stat. The `comm` field (#2) may contain
-// spaces and parens, so anchor parsing on the last ')'. Returns 0 on failure.
-static pid_t proc_pgrp(pid_t pid) {
-    char path[64];
-    snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return 0;
-    char sb[512];
-    ssize_t n = read(fd, sb, sizeof(sb) - 1);
-    close(fd);
-    if (n <= 0) return 0;
-    sb[n] = '\0';
-    char *rp = strrchr(sb, ')');
-    if (!rp || rp[1] != ' ') return 0;
-    char state; int ppid; int pgrp;
-    if (sscanf(rp + 2, "%c %d %d", &state, &ppid, &pgrp) != 3) return 0;
-    return (pid_t)pgrp;
-}
-
-// state + ppid from /proc/<pid>/stat in one read. Returns 0 on failure.
-static int proc_stat_state_ppid(pid_t pid, char *state, pid_t *ppid) {
-    char path[64];
-    snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return 0;
-    char sb[512];
-    ssize_t n = read(fd, sb, sizeof(sb) - 1);
-    close(fd);
-    if (n <= 0) return 0;
-    sb[n] = '\0';
-    char *rp = strrchr(sb, ')');
-    if (!rp || rp[1] != ' ') return 0;
-    int pp;
-    if (sscanf(rp + 2, "%c %d", state, &pp) != 2) return 0;
-    *ppid = (pid_t)pp;
-    return 1;
 }
 
 // Raw kernel wait channel (/proc/<pid>/wchan), "" if unreadable/running.
@@ -712,6 +718,15 @@ static int darwin_is_blocked_on_tty(pid_t pid) {
 }
 #endif
 
+void bridge_pty_probe_share(int on) {
+#if defined(__linux__)
+    g_procs.shared = on;
+    g_procs.fresh = 0;
+#else
+    (void)on;
+#endif
+}
+
 int bridge_pty_probe_blocked(const bridge_pty_t *p, int echo_baseline,
                              long *fg_pid, int *password_prompt) {
     if (fg_pid) *fg_pid = 0;
@@ -780,22 +795,16 @@ int bridge_pty_probe_blocked(const bridge_pty_t *p, int echo_baseline,
     int how = proc_is_blocked_on_tty(fg);
     pid_t blocked_pid = how ? fg : 0;
     if (how != 1) {
-        // Slow path: scan /proc for any task whose pgrp matches `fg` and that
-        // is parked in a tty read. Costs ~one open+read per running task,
-        // gated by the caller's PAUSE_POLL_MS so it runs at most a few Hz.
-        DIR *d = opendir("/proc");
-        if (!d) return 0;
-        struct dirent *e;
-        while ((e = readdir(d)) != NULL) {
-            if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
-            pid_t pid = (pid_t)atoi(e->d_name);
-            if (pid <= 0 || pid == fg) continue;
-            if (proc_pgrp(pid) != fg) continue;
+        // Slow path: any other task of the `fg` pgrp that is parked in a tty
+        // read. The pgrp members come from the /proc pass (see g_procs).
+        if (!procs_table()) return 0;
+        for (int i = 0; i < g_procs.n; i++) {
+            pid_t pid = g_procs.v[i].pid;
+            if (g_procs.v[i].pgrp != fg || pid == fg) continue;
             int h = proc_is_blocked_on_tty(pid);
             if (h == 1 || (h == 2 && how == 0)) { how = h; blocked_pid = pid; }
             if (how == 1) break;
         }
-        closedir(d);
         if (blocked_pid == 0) return 0;
     }
     if (fg_pid) *fg_pid = blocked_pid;
@@ -819,21 +828,22 @@ int bridge_pty_probe_blocked(const bridge_pty_t *p, int echo_baseline,
 }
 
 #if defined(__linux__)
-typedef struct { pid_t *pid, *ppid; char *st; int n; char *out; size_t cap, u; } ptree_t;
+typedef struct { char *out; size_t cap, u; } ptree_t;
 
 static void ptree_emit(ptree_t *t, pid_t parent, int depth) {
-    for (int i = 0; i < t->n && t->u + 1 < t->cap; i++) {
-        if (t->ppid[i] != parent) continue;
-        char wchan[48]; proc_wchan(t->pid[i], wchan, sizeof wchan);
-        if (!wchan[0]) { wchan[0] = t->st[i]; wchan[1] = '\0'; }   // running: R/D/...
+    for (int i = 0; i < g_procs.n && t->u + 1 < t->cap; i++) {
+        const proc_ent_t *pe = &g_procs.v[i];
+        if (pe->ppid != parent) continue;
+        char wchan[48]; proc_wchan(pe->pid, wchan, sizeof wchan);
+        if (!wchan[0]) { wchan[0] = pe->state; wchan[1] = '\0'; }   // running: R/D/...
         char args[240];
-        if (!proc_cmdline(t->pid[i], args, sizeof args)) snprintf(args, sizeof args, "?");
+        if (!proc_cmdline(pe->pid, args, sizeof args)) snprintf(args, sizeof args, "?");
         // "<indent>└ <cmdline>  <wchan>" — raw values, minimal chars.
         int w = snprintf(t->out + t->u, t->cap - t->u, "%*s%s%s  %s\n",
                          depth * 2, "", depth ? "\u2514 " : "", args, wchan);
         if (w < 0) return;
         t->u += (size_t)w < t->cap - t->u ? (size_t)w : t->cap - t->u - 1;
-        if (depth < 16) ptree_emit(t, t->pid[i], depth + 1);
+        if (depth < 16) ptree_emit(t, pe->pid, depth + 1);
     }
 }
 #endif
@@ -843,25 +853,13 @@ size_t bridge_pty_stdin_waiter(const bridge_pty_t *p, char *out, size_t cap) {
     out[0] = '\0';
 #if defined(__linux__)
     if (!p || p->child_pid <= 0) return 0;
-    // Park-time only (never the hot path): one /proc pass reading each stat
-    // once, then a forest of everything under the RUN shell: raw cmdline +
+    // Park-time only (never the hot path): the process table, then a forest
+    // of everything under the RUN shell: raw cmdline +
     // raw wchan (state char when running). No interpretation — the reader of a prompt is not
     // always the leaf (tzdata: debconf's frontend reads the tty, its
     // tzdata.config child reads a pipe), and the model reads ps output fluently.
-    enum { MAXP = 8192 };   // static: ~72 KB, covers a busy desktop
-    static pid_t pid[MAXP], ppid[MAXP];
-    static char st[MAXP];
-    int n = 0;
-    DIR *d = opendir("/proc");
-    if (!d) return 0;
-    struct dirent *e;
-    while ((e = readdir(d)) != NULL && n < MAXP) {
-        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
-        pid_t x = (pid_t)atoi(e->d_name);
-        if (x > 1 && proc_stat_state_ppid(x, &st[n], &ppid[n])) pid[n++] = x;
-    }
-    closedir(d);
-    ptree_t t = { pid, ppid, st, n, out, cap, 0 };
+    if (!procs_table()) return 0;
+    ptree_t t = { out, cap, 0 };
     ptree_emit(&t, p->child_pid, 0);
     if (t.u == 0) return 0;                               // shell has no children
     while (t.u > 0 && out[t.u - 1] == '\n') t.u--;       // trailing newline

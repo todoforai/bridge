@@ -136,6 +136,13 @@ int bridge_pty_pollfd(const bridge_pty_t *p);
 int bridge_pty_probe_blocked(const bridge_pty_t *p, int echo_baseline,
                              long *fg_pid, int *password_prompt);
 
+// Probing many PTYs in one pass: between share(1) and share(0) the probes
+// (and bridge_pty_stdin_waiter) reuse a single process-table scan, taken by
+// the first that needs one, instead of one each. Outside such a pass every
+// call scans afresh.
+// Linux only; a no-op elsewhere.
+void bridge_pty_probe_share(int on);
+
 // Raw process tree under the shell for the park frame, one line per process:
 // "<indent>└ <cmdline>  <wchan>" (state char instead of wchan when running). When a prompt was
 // redirected away (`apt-get ... >/dev/null` → tzdata debconf) the agent sees

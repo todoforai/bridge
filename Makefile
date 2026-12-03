@@ -360,6 +360,12 @@ test-probe: | build
 	$(CC) -O0 -g -Wall -iquote . -o build/test-probe test/test_probe.c $(TEST_DEPS) -lutil
 	./build/test-probe
 
+# One /proc scan per probing pass, however many sessions are probed in it.
+.PHONY: test-probe-share
+test-probe-share: | build
+	$(CC) -O0 -g -Wall -iquote . -o build/test-probe-share test/test_probe_share.c env_path.c policy.c json.c -lutil
+	./build/test-probe-share
+
 # Prompt-shaped output tail: the corroboration that stops a merely-slow command
 # (macOS has no wait channel, so the probe alone cannot tell) from being parked.
 # Trailing `| tail -N` strip on the RUN path: parser cases + live steps on a

@@ -654,6 +654,9 @@ typedef struct {
     int pinned;
 
     session_t *sessions;     // heap, length = g_max_sessions
+    // Awaiting-input probe tick: all sessions are probed in the same loop
+    // pass so they share one /proc scan (bridge_pty_probe_share).
+    int64_t  probe_tick_ms;
     uint8_t  pty_buf[BUF_SIZE];
 
     uint8_t  msg_buf[BRIDGE_MAX_RECV_FRAME];   // inbound plaintext (identity maxFrame)
@@ -4155,7 +4158,11 @@ static void service_sessions(edge_t *e) {
     }
 
     // Awaiting-input probe: see PAUSE_POLL_MS / PAUSE_CONFIRM_TICKS comments above.
-    for (int i = 0; i < g_max_sessions; i++) {
+    // One tick for every session, not a timer each: the sessions due on it
+    // share a single /proc scan, whatever their number.
+    int probe_tick = now - e->probe_tick_ms >= PAUSE_POLL_MS;
+    if (probe_tick) { e->probe_tick_ms = now; bridge_pty_probe_share(1); }
+    for (int i = 0; probe_tick && i < g_max_sessions; i++) {
         session_t *s = &e->sessions[i];
         if (!s->active || s->state != SESS_RUNNING || s->parked || s->no_input) continue;
         if (now - s->last_pause_poll_ms < PAUSE_POLL_MS) continue;
@@ -4185,6 +4192,7 @@ static void service_sessions(edge_t *e) {
         if (s->bg) { if (!s->bg_awaiting) send_task_state(e, s, 1); continue; }
         park_step(e, s, pwd || tail == 2, "probe");
     }
+    if (probe_tick) bridge_pty_probe_share(0);
 
     // Background tasks: feed new .input bytes into the PTY; escalate a
     // TASK_KILL whose ^C was ignored.

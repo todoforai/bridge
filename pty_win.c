@@ -802,6 +802,8 @@ size_t bridge_pty_stdin_waiter(const bridge_pty_t *p, char *out, size_t cap) {
     return 0;
 }
 
+void bridge_pty_probe_share(int on) { (void)on; }
+
 int bridge_pty_probe_blocked(const bridge_pty_t *p, int echo_baseline,
                              long *fg_pid, int *password_prompt) {
     (void)echo_baseline;  // No ECHO introspection on Windows; see file header.
