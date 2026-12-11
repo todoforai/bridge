@@ -121,7 +121,7 @@ release-darwin-arm64: agent_browser_guard.h | build
 # bundles a recent mingw-w64.
 # _WIN32_WINNT=0x0A00 unlocks CreatePseudoConsole (Win10 1809+).
 release-windows-x64: agent_browser_guard.h | build
-	zig cc -target x86_64-windows-gnu \
+	zig cc -target x86_64-windows-gnu -municode \
 	    -U_WIN32_WINNT -UNTDDI_VERSION -UWINVER \
 	    -D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A000006 -DWINVER=0x0A00 \
 	    -Wno-macro-redefined \

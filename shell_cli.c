@@ -1061,6 +1061,24 @@ int cmd_skill(int argc, char **argv) {
     return rc;
 }
 
+// Backend replies are UTF-8. Bypass the shared console code page, but keep
+// redirected output byte-for-byte intact.
+int cli_output(int fd, const char *text, size_t n) {
+#ifdef _WIN32
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    DWORD mode, written;
+    if (n && GetConsoleMode(h, &mode)) {
+        wchar_t *wide = malloc(n * sizeof *wide);
+        if (!wide) return -1;
+        int len = MultiByteToWideChar(CP_UTF8, 0, text, (int)n, wide, (int)n);
+        int ok = len && WriteConsoleW(h, wide, len, &written, NULL) && written == (DWORD)len;
+        free(wide);
+        return ok ? 0 : -1;
+    }
+#endif
+    return write_all(fd, text, n);
+}
+
 // ── `tfa-search`, `tfa-question`, `tfa-show` — commands that run in the backend ──
 // Each is a REST call or two, so nothing of them lives here: argv goes up the
 // relay (kind `cli`), the backend runs the command (packages/shared-fbe
@@ -1281,8 +1299,8 @@ static int cli_run(const char *name, int argc, char **argv, const char *input, s
         // trust as the output it prints. A file we can't write fails the run, nothing else printed.
         if (has_file && cli_write_file(path, nl + 1 + out + er, (size_t)fs, err, sizeof err) < 0) break;
         // stdout gone (`| head`): 141 like any filter, the command itself already ran.
-        rc = write_all(1, nl + 1, (size_t)out) < 0 ? 141 : (int)(code & 0xff);
-        (void)write_all(2, nl + 1 + out, (size_t)er);
+        rc = cli_output(1, nl + 1, (size_t)out) < 0 ? 141 : (int)(code & 0xff);
+        (void)cli_output(2, nl + 1 + out, (size_t)er);
         err[0] = '\0';
         break;
     }

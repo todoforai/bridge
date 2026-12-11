@@ -2,6 +2,7 @@
 #ifndef BRIDGE_SUBCMD_H
 #define BRIDGE_SUBCMD_H
 
+#include <stddef.h>
 extern const char *USAGE_MAIN;
 
 // cmd_login returns CMD_RC_HELP on `-h/--help` so main() can skip the daemon.
@@ -35,6 +36,7 @@ int  cmd_skill(int argc, char **argv);
 extern const char *const BRIDGE_CLI_NAMES[];   // NULL-terminated
 int  bridge_cli_builtin(const char *name);
 int  cmd_cli(const char *name, int argc, char **argv);
+int  cli_output(int fd, const char *text, size_t n);
 #ifndef _WIN32
 // (Re)point ~/.todoforai/<subdir>/<name> at this binary. Idempotent, best
 // effort. replace_foreign=0 leaves a file or non-bridge link there alone.

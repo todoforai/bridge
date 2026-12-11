@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "webfetch.h"
+#include "subcmd.h"
 #include "html2md/md.h"
 #include "noise.h"   /* noise_random */
 
@@ -232,7 +233,7 @@ int cmd_webfetch(int argc, char **argv, webfetch_relay_fn relay) {
     if (i == n) { fputs("tfa-webfetch: no readable text (JS-only page: agent-browser)\n", stderr); goto done; }
     if (cut) fputs("tfa-webfetch: content cut at 600 KB\n", stderr);
     if (markdown) {
-        rc = fwrite(text, 1, n, stdout) == n && !fflush(stdout) ? 0 : 1;
+        rc = cli_output(1, text, n) < 0;
         goto done;
     }
     /* Random fence the page does not contain, so it cannot fake the end of the page and talk as the caller. */
