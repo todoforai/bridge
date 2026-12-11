@@ -236,6 +236,23 @@ int main(void) {
     assert(strstr(out, "not attached: no running command for this block") && strstr(out, "rc=1"));
     printf("ok 2 backend error surfaced\n");
 
+    // Audio on stdin uses the same binary relay; redirected output stays raw.
+    reset();
+    snprintf(cmd, sizeof cmd, "printf 'RIFF1234WAVEdata' | %s build/sr/tfa-cat; echo rc=$?", env);
+    run(cmd, 1, out, sizeof out);
+    assert(strstr(out, "rc=0") && strstr(frames, "audio/wav") && strstr(frames, "stdin-1.wav"));
+    assert(decoded(dec, sizeof dec) == 16 && !memcmp(dec, "RIFF1234WAVEdata", 16));
+    reset();
+    snprintf(cmd, sizeof cmd, "printf 'ID3\\004\\000\\000\\000\\000\\000\\000test' > build/sr/a.mp3 && %s build/sr/tfa-cat build/sr/a.mp3; echo rc=$?", env);
+    run(cmd, 1, out, sizeof out);
+    assert(strstr(out, "rc=0") && strstr(frames, "audio/mpeg") && decoded(dec, sizeof dec) == 14);
+
+    reset();
+    snprintf(cmd, sizeof cmd, "%s build/sr/tfa-cat build/sr/a.mp3 > build/sr/copy.mp3 && cmp build/sr/a.mp3 build/sr/copy.mp3 && echo same", env);
+    run(cmd, 0, out, sizeof out);
+    assert(strstr(out, "same") && frames_len == 0);
+    printf("ok WAV stdin, MP3 file, audio redirection\n");
+
     // 3. Text → plain cat, no frames. Redirected PNG → raw bytes, no frames.
     reset();
     snprintf(cmd, sizeof cmd, "%s build/sr/tfa-cat build/sr/t.txt; %s build/sr/tfa-cat build/sr/a.png > build/sr/copy.png && cmp build/sr/a.png build/sr/copy.png && echo same", env, env);

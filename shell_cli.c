@@ -97,7 +97,7 @@ int cmd_live(int argc, char **argv) {
 // ── `tfa-cat` — cat, except media printed to the agent's terminal reaches the model ──
 // POSIX: the bridge symlinks ~/.todoforai/tools/bin/tfa-cat to itself and
 // dispatches on argv[0]; Windows: a tfa-cat() shell function → `<bridge> __cat`.
-// stdout = the RUN's terminal → images/PDFs (sniffed by magic bytes) go through
+// stdout = the RUN's terminal → images/PDFs/WAV/MP3 (sniffed by magic bytes) go through
 // the relay to the running bash block; the backend hands them to the agent
 // with this bash call's result. Text, and redirected/piped stdout, is plain cat.
 
@@ -109,6 +109,11 @@ static const char *cat_sniff(const unsigned char *b, size_t n, const char **ext)
     if (n >= 3 && b[0] == 0xff && b[1] == 0xd8 && b[2] == 0xff) { *ext = "jpg"; return "image/jpeg"; }
     if (n >= 6 && (!memcmp(b, "GIF87a", 6) || !memcmp(b, "GIF89a", 6))) { *ext = "gif"; return "image/gif"; }
     if (n >= 12 && !memcmp(b, "RIFF", 4) && !memcmp(b + 8, "WEBP", 4)) { *ext = "webp"; return "image/webp"; }
+    if (n >= 12 && !memcmp(b, "RIFF", 4) && !memcmp(b + 8, "WAVE", 4)) { *ext = "wav"; return "audio/wav"; }
+    // MP3: ID3v2 or an MPEG Layer III frame (reject reserved version/rate).
+    if ((n >= 10 && !memcmp(b, "ID3", 3) && b[3] >= 2 && b[3] <= 4) ||
+        (n >= 4 && b[0] == 0xff && (b[1] & 0xe6) == 0xe2 && (b[1] & 0x18) != 8 &&
+         (b[2] & 0xf0) != 0xf0 && (b[2] & 0x0c) != 0x0c)) { *ext = "mp3"; return "audio/mpeg"; }
     if (n >= 5 && !memcmp(b, "%PDF-", 5)) { *ext = "pdf"; return "application/pdf"; }
     return NULL;
 }
@@ -116,6 +121,8 @@ static const char *cat_sniff(const unsigned char *b, size_t n, const char **ext)
 // Could b[0..n) still grow into a supported magic? (Stop sniffing as soon as not,
 // so a short line on an open pipe prints at once, like cat.)
 static int cat_may_match(const unsigned char *b, size_t n) {
+    if (n && b[0] == 0xff && (n == 1 || (b[1] & 0xe6) == 0xe2)) return 1;
+    if (!memcmp(b, "ID3", n < 3 ? n : 3) && (n <= 3 || (b[3] >= 2 && b[3] <= 4))) return 1;
     static const char *const pre[] = { "\x89PNG\r\n\x1a\n", "\xff\xd8\xff", "GIF8", "RIFF", "%PDF-" };
     for (size_t i = 0; i < sizeof pre / sizeof *pre; i++) {
         size_t m = strlen(pre[i]);
@@ -686,7 +693,7 @@ static int skill_path(const char *spec, char *out, size_t cap) {
 }
 
 // A backend resource, as the agent's `read` sees it. On the agent's terminal
-// an image/PDF is attached by the backend directly (no bytes come here);
+// supported media is attached by the backend directly (no bytes come here);
 // anything else — and everything when piped — is printed like a file.
 // The command name in messages: `tfa-skill` reuses cat_one through a skill: ref.
 static const char *cat_prog = "tfa-cat";
@@ -816,7 +823,7 @@ int cmd_cat(int argc, char **argv) {
     }
     if (argc >= 2 && (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help"))) {
         printf("Usage: tfa-cat [FILE|REF][:FROM[:TO]]...   (no FILE or - = stdin)\n"
-               "cat, but images/PDFs printed to an agent's terminal are attached to the bash call,\n"
+               "cat, but images/PDFs/WAV/MP3 printed to an agent's terminal are attached to the bash call,\n"
                "so the model sees them. Redirected/piped output is raw bytes, exactly like cat.\n"
                "  FILE:FROM:TO            lines FROM..TO only (FILE:FROM = to the end)\n"
                "  todoforai:<path>        a TODOforAI file, e.g. todoforai:todos/<todoId>/<name>\n"
