@@ -581,7 +581,7 @@ static int output_tail_is_prompt(const session_t *s) {
     "tfa-files() { '%s' __cli tfa-files \"$@\"; }; tfa-imagegen() { '%s' __cli tfa-imagegen \"$@\"; }; " \
     "tfa-videogen() { '%s' __cli tfa-videogen \"$@\"; }; tfa-music() { '%s' __cli tfa-music \"$@\"; }; " \
     "tfa-stt() { '%s' __cli tfa-stt \"$@\"; }; tfa-tts() { '%s' __cli tfa-tts \"$@\"; }; tfa-speech() { '%s' __cli tfa-speech \"$@\"; }; tfa-sfx() { '%s' __cli tfa-sfx \"$@\"; }; " \
-    "tfa-treg() { '%s' __cli tfa-treg \"$@\"; }; tfa-device() { '%s' __cli tfa-device \"$@\"; }; " \
+    "tfa-treg() { '%s' __cli tfa-treg \"$@\"; }; tfa-device() { '%s' __cli tfa-device \"$@\"; }; tfa-classify() { '%s' __cli tfa-classify \"$@\"; }; " \
     "tfa-summary() { '%s' __cli tfa-summary \"$@\"; }; tfa-review() { '%s' __cli tfa-review \"$@\"; }; tfa-explore() { '%s' __cli tfa-explore \"$@\"; }; tfa-handoff() { '%s' __cli tfa-handoff \"$@\"; }; " WEBFETCH_SHIM_FMT ADB_SHIM_FMT
 #endif
 
@@ -3244,7 +3244,7 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
                 }
                 q[qn] = '\0';
 #ifdef _WIN32
-                int dn = snprintf(dshim, sizeof dshim, DETACH_SHIM_FMT, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q);  // one per %s (DETACH + ADB + TAIL)
+                int dn = snprintf(dshim, sizeof dshim, DETACH_SHIM_FMT, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q);  // one per %s (DETACH + ADB + TAIL)
 #else
                 int dn = snprintf(dshim, sizeof dshim, TAIL_SHIM_FMT, q);
 #endif
