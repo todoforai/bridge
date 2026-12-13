@@ -26,9 +26,7 @@
 #endif
 
 #include "json.h"
-#ifdef _WIN32
-#  include "pty.h"   // bridge_pty_resolve_shell
-#endif
+#include "pty.h"
 
 // Read first matching `KEY=value` line from a small text file. Strips surrounding
 // quotes. Returns 0 on found, -1 otherwise. Caller-owned `out` is NUL-terminated.
@@ -289,6 +287,8 @@ static void detect_gpu(char *out, size_t cap) {
 
 void bridge_identity_gather(bridge_identity_t *id) {
     memset(id, 0, sizeof(*id));
+    // Report the actual RUN shell, not the user's login shell.
+    snprintf(id->shell, sizeof(id->shell), "%s", bridge_pty_resolve_shell(NULL));
 
 #ifdef _WIN32
     snprintf(id->os, sizeof(id->os), "Windows");
@@ -334,12 +334,6 @@ void bridge_identity_gather(bridge_identity_t *id) {
     const char *home = getenv("USERPROFILE");
     snprintf(id->home, sizeof(id->home), "%s", home ? home : "C:\\");
 
-    // Report the shell RUN will actually spawn (BRIDGE_SHELL → Git Bash →
-    // PATH bash → cmd.exe), not an env guess — the agent's systemprompt shows
-    // this, and a "bash" label over a cmd.exe reality makes every RUN
-    // silently broken.
-    snprintf(id->shell, sizeof(id->shell), "%s", bridge_pty_resolve_shell(NULL));
-
     if (!_getcwd(id->cwd, sizeof(id->cwd)))
         snprintf(id->cwd, sizeof(id->cwd), "C:\\");
 #else
@@ -359,9 +353,6 @@ void bridge_identity_gather(bridge_identity_t *id) {
     detect_distro(id->os, id->distro, sizeof(id->distro), id->distro_version, sizeof(id->distro_version));
     detect_device_type(id->os, id->device_type, sizeof(id->device_type));
 
-    // The shell RUN actually spawns (main.c DEFAULT_SHELL), not the login
-    // shell: a "zsh" label over /bin/sh makes bash/zsh-isms fail silently.
-    snprintf(id->shell, sizeof(id->shell), "/bin/sh");
     struct passwd *pw = getpwuid(getuid());
     if (pw) {
         snprintf(id->user,  sizeof(id->user),  "%s", pw->pw_name ? pw->pw_name : "unknown");

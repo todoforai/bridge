@@ -248,7 +248,7 @@ int main(void) {
         e->noise.handshake_done = 1;
         session_t *s = &e->sessions[0];
         assert(bridge_pty_spawn(&s->pty, shells[i], NULL, /*no_echo=*/1) == 0);
-        char init[256];   // as handle_command does for a fresh shell
+        char init[BRIDGE_PTY_INIT_CAP];   // as handle_command does for a fresh shell
         size_t in_n = build_init_line(init, sizeof init);
         assert(in_n == 0 || bridge_pty_write_all(&s->pty, init, in_n) == 0);
         s->active = 1;

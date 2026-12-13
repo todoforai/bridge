@@ -246,6 +246,11 @@ GNU/BSD/macOS userspace; no extra installation needed.
 
 ## Notes
 
+- POSIX agent commands use `/bin/bash`, then `/usr/bin/bash`, falling back to
+  `/bin/sh` if neither is executable. Set `BRIDGE_SHELL` to an absolute path
+  to a compatible shell (e.g. `/bin/sh`) before starting the bridge to override.
+  Interactive Bash skips startup files and does not save agent commands to history.
+
 - POSIX + Windows (ConPTY, Win10 1809+). Windows build via
   `make release-windows-x64` (zig cc + mingw-w64). On Windows the bridge
   spawns a POSIX shell inside ConPTY — set `BRIDGE_SHELL` to override,

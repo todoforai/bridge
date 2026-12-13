@@ -153,12 +153,8 @@ static char *bridge_expand_tilde(const char *p) {
 // Plain HTTP port — bridge has no TLS client; Noise provides end-to-end crypto.
 #define DEFAULT_PORT         80
 #define DEFAULT_PATH         "/ws/v2/bridge"
-#ifdef _WIN32
-// pty_win.c resolves NULL → $BRIDGE_SHELL → Git Bash → bash.exe (PATH) → cmd.exe.
+// NULL lets the platform PTY resolver pick the same shell reported by identity.
 #define DEFAULT_SHELL        NULL
-#else
-#define DEFAULT_SHELL        "/bin/sh"
-#endif
 #define BUF_SIZE             4096
 // Soft cap on concurrent PTYs. Overridable at runtime via BRIDGE_MAX_SESSIONS;
 // see `g_max_sessions` and `resolve_max_sessions()`. Each slot is ~4.5 KB in
@@ -760,8 +756,8 @@ static size_t gen_begin_sentinel(char *out, size_t cap) {
 // themselves (Git Bash, POSIX ptys); a no-op on busybox-w32/ConPTY where
 // conhost echoes. Either way the per-step begin drain removes the leftovers.
 //
-// POSIX bash only (`[ -n "$BASH_VERSION" ]`): `set +o emacs +o vi +H` turns
-// readline and history expansion off. Our input is a program, not keystrokes:
+// POSIX Bash only: disable readline, history recording and history expansion.
+// Our input is a program, not keystrokes:
 // with readline on and a non-UTF-8 locale (convert-meta), every UTF-8 byte
 // ≥0x80 became a Meta key — `ö` = C3 B6 = M-C M-6 → digit-argument 6, so the
 // next letter was inserted 6× ("kzzzzzzssssss"), and history-motion metas
@@ -773,7 +769,7 @@ static size_t build_init_line(char *out, size_t cap) {
 #ifdef _WIN32
 #  define NO_LINE_EDIT ""
 #else
-#  define NO_LINE_EDIT "[ -n \"$BASH_VERSION\" ] && set +o emacs +o vi +H; "
+#  define NO_LINE_EDIT "[ \"$BASH_VERSION\" ] && set +o emacs +o vi +o history +H; "
 #endif
     // The pager vars are also set at spawn (pty_posix.c/pty_win.c), but rc
     // files run after that and may override them — so they are re-set here,
@@ -2938,7 +2934,7 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
             // extra round-trip latency. Shells that ignore it (busybox-w32,
             // cmd) are still covered by the per-step begin drain.
             if (!adopted) {
-                char init_line[256];
+                char init_line[BRIDGE_PTY_INIT_CAP];
                 size_t in_n = s->cmd_mode
                     ? build_init_line_cmd(init_line, sizeof init_line)
                     : build_init_line(init_line, sizeof init_line);
@@ -5120,7 +5116,7 @@ int bridge_main(int argc, char **argv) {
     {
         // Pre-warmed one-shot shells (pty_pool.h). Same init line a cold
         // one-shot gets, so an adopted shell is indistinguishable at its prompt.
-        char init_line[256];
+        char init_line[BRIDGE_PTY_INIT_CAP];
         size_t in_n = build_init_line(init_line, sizeof init_line);
         pty_pool_init(DEFAULT_SHELL, init_line, in_n);
     }

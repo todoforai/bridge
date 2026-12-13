@@ -7,6 +7,9 @@
 #  include <sys/types.h>
 #endif
 
+// Shared by cold and pre-warmed shells; stay below macOS MAX_CANON (1024).
+#define BRIDGE_PTY_INIT_CAP 512
+
 typedef struct {
 #ifdef _WIN32
     // ConPTY backend (see pty_win.c). Opaque void* so callers don't pull
@@ -27,14 +30,14 @@ typedef struct {
     int    alive;
 } bridge_pty_t;
 
-#ifdef _WIN32
-// Resolve which shell bridge_pty_spawn(NULL, …) would actually run:
+// Resolve the shell for both spawn paths and device identity. NULL selects
+// $BRIDGE_SHELL, then /bin/bash → /usr/bin/bash → /bin/sh on POSIX.
+// Windows:
 // $BRIDGE_SHELL → Git for Windows bash.exe/sh.exe → PATH bash.exe/sh.exe
 // (never the System32 WSL stub) → provisioned busybox → cmd.exe. Returns a
 // static buffer. Used by identity reporting and the RUN cmd.exe pre-check so
 // all three always agree.
 const char *bridge_pty_resolve_shell(const char *shell);
-#endif
 
 // Spawn `shell` in a new PTY. `cwd` may be NULL. If `no_echo`, the slave
 // terminal starts with ECHO/ECHOE/ECHOK cleared (used by RUN to keep wrapper

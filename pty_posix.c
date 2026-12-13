@@ -58,7 +58,22 @@ static void spawn_env_init(void) {
     g_askpass = bridge_ensure_askpass();        // NULL ok: no askpass routing
 }
 
+// Only probe trusted absolute paths, never the workspace or the login shell.
+static const char *default_shell(const char *bin, const char *usr_bin) {
+    if (access(bin, X_OK) == 0) return bin;
+    if (access(usr_bin, X_OK) == 0) return usr_bin;
+    return "/bin/sh";
+}
+
+const char *bridge_pty_resolve_shell(const char *shell) {
+    if (shell && *shell) return shell;
+    const char *override = getenv("BRIDGE_SHELL");
+    if (override && override[0] == '/') return override;
+    return default_shell("/bin/bash", "/usr/bin/bash");
+}
+
 int bridge_pty_spawn(bridge_pty_t *p, const char *shell, const char *cwd, int no_echo) {
+    shell = bridge_pty_resolve_shell(shell);
     spawn_env_init();
     // Pre-build termios so the slave starts in the desired mode. Setting echo
     // from the child after fork races against the parent's first write.
@@ -77,7 +92,7 @@ int bridge_pty_spawn(bridge_pty_t *p, const char *shell, const char *cwd, int no
     // Canonical mode from the start: VEOF (^D) releases a stdin reader and
     // erase/kill work for INPUT. ICANON caps a line at MAX_CANON (1024 on
     // macOS) and drops the rest, so the bridge only ever types short lines:
-    // the ≤256-byte init and a RUN's `. '<file>'` (see RUN staging in main.c).
+    // the init line and a RUN's `. '<file>'` (see RUN staging in main.c).
     t.c_lflag = ISIG | ICANON | IEXTEN;
     if (!no_echo) t.c_lflag |= ECHO | ECHOE | ECHOK;
 
@@ -135,6 +150,8 @@ int bridge_pty_spawn(bridge_pty_t *p, const char *shell, const char *cwd, int no
         setenv("TERM", "xterm-256color", 1);
         setenv("PS1", "", 1);
         setenv("PS2", "", 1);
+        // Before Bash reads history (even when invoked as sh), not just at exit.
+        setenv("HISTFILE", "/dev/null", 1);
         // Bridge RUNs are automated even though they execute inside a PTY.
         // Keep common CLIs from opening interactive pagers such as less(1),
         // which otherwise park the step at "(END)" and require injected `q`.
@@ -187,6 +204,7 @@ int bridge_pty_spawn(bridge_pty_t *p, const char *shell, const char *cwd, int no
 }
 
 int bridge_pty_spawn_detached(const char *shell, const char *cmd, const char *cwd) {
+    shell = bridge_pty_resolve_shell(shell);
     spawn_env_init();
     // fork → setsid → fork: the grandchild is reparented to init (never ours
     // to reap, survives a daemon restart) and, being no session leader, can

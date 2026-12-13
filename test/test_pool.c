@@ -110,7 +110,7 @@ int main(void) {
     int fails = 0;
     setenv("BRIDGE_SPARES", "2", 1);
     {
-        char init_line[256];
+        char init_line[BRIDGE_PTY_INIT_CAP];
         size_t in_n = build_init_line(init_line, sizeof init_line);
         pty_pool_init(DEFAULT_SHELL, init_line, in_n);
     }
@@ -126,7 +126,8 @@ int main(void) {
     assert(mkdtemp(dir));
     // JSON-escape not needed: no quotes/backslashes JSON cares about… except the
     // apostrophe, which is fine in JSON. Good — it stresses the shell quoting.
-    send_run(e, "pwd; exit 7", dir);
+    // A skipped init leaves history enabled in an interactive Bash spare.
+    send_run(e, "if [ -n \"$BASH_VERSION\" ] && shopt -qo history; then exit 8; fi; pwd; exit 7", dir);
     CHECK(pump_until(e, no_active, 5000) && g_step_done == 1, "adopted run finished (done=%d)", g_step_done);
     CHECK(strstr(g_out, dir) != NULL, "adopted run pwd == cwd (out=%.*s)", (int)g_out_len, g_out);
     CHECK(g_last_code == 7, "adopted run exit code 7 (got %d)", g_last_code);

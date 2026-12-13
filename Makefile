@@ -173,6 +173,11 @@ test-run-bytes-win: agent_browser_guard.h | build
 	    -o build/test-run-bytes-win.exe test/test_run_bytes.c $(filter-out entry_main.c main.c,$(WIN_SRCS)) \
 	    -lws2_32 -ladvapi32 -luserenv -lshell32 -lole32
 
+.PHONY: test-shell
+test-shell: | build
+	$(CC) -O0 -g -Wall -Wextra -iquote . -o build/test-shell test/test_shell.c $(filter-out pty_posix.c,$(TEST_DEPS)) -lutil
+	./build/test-shell
+
 # bridge_pty_close must never block the single-threaded event loop.
 .PHONY: test-pty-close
 test-pty-close: | build

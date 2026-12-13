@@ -39,7 +39,7 @@ typedef struct {
 static spare_t     g_spares[PTY_POOL_MAX];
 static int         g_target = -1;          // -1 = init not run, 0 off
 static const char *g_shell;
-static char        g_init[256];
+static char        g_init[BRIDGE_PTY_INIT_CAP + sizeof MARKER_CMD];
 static size_t      g_init_len;
 
 static void sleep_ms(int ms) {
@@ -67,7 +67,7 @@ static void spare_drop(spare_t *sp);
 
 void pty_pool_init(const char *shell, const char *init, size_t init_len) {
     g_shell = shell;
-    if (init_len + sizeof MARKER_CMD > sizeof g_init) init_len = 0;  // never expected
+    if (init_len > sizeof g_init - sizeof MARKER_CMD) { g_target = 0; return; }
     memcpy(g_init, init, init_len);
     memcpy(g_init + init_len, MARKER_CMD, sizeof MARKER_CMD - 1);
     g_init_len = init_len + sizeof MARKER_CMD - 1;
