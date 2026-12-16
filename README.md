@@ -1,5 +1,8 @@
 # TODOforAI Bridge
 
+[![GitHub release](https://img.shields.io/github/v/release/todoforai/bridge)](https://github.com/todoforai/bridge/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Native bridge runtime. Connects user machines, Firecracker sandboxes, and
 cloud VMs to the TODOforAI backend over an encrypted WebSocket channel.
 
@@ -359,6 +362,10 @@ Limitations (v1):
   for all hosts) make it not ready instead of being overridden.
 - `~/.ssh` is taken from the passwd entry (as ssh does), not `$HOME`.
 - Removal is manual: delete the `Include` line and `~/.ssh/tfa_cloud*`.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup and pull-request guidelines, and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for community expectations. For security reports, see [SECURITY.md](SECURITY.md).
 
 ## License
 
