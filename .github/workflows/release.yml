@@ -223,7 +223,7 @@ jobs:
     continue-on-error: true
     steps:
       - name: Download windows artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: todoforai-bridge-windows-x64
           path: signdir
@@ -269,7 +269,7 @@ jobs:
           fetch-depth: 0
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
