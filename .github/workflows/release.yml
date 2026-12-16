@@ -59,7 +59,7 @@ jobs:
       CERT: ${{ secrets.APPLE_CERT_P12_BASE64 }}
     steps:
       - name: Checkout bridge
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: bridge
           # On manual runs, build the requested tag (not the default branch),
@@ -71,7 +71,7 @@ jobs:
       # c-core is a sibling repo (not a submodule). The Makefile resolves CORE
       # to ../todoforai-c-core, which is this checkout one level up from bridge/.
       - name: Checkout todoforai-c-core
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: todoforai/todoforai-c-core
           path: todoforai-c-core
@@ -264,7 +264,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout (for gh CLI context & commit notes)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 

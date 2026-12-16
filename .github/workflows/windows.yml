@@ -39,14 +39,14 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout bridge
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: bridge
           fetch-depth: 0   # `git describe --tags` for BRIDGE_VERSION
 
       # c-core is a sibling repo (Makefile resolves CORE to ../todoforai-c-core).
       - name: Checkout todoforai-c-core
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: todoforai/todoforai-c-core
           path: todoforai-c-core
@@ -204,7 +204,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout bridge
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Run install.ps1 (custom prefix, latest release)
         shell: pwsh
