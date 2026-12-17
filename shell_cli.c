@@ -137,8 +137,9 @@ int cmd_acp(int argc, char **argv) {
     close(in[0]); close(out[1]);
     int ended = shell_client_pump(s, in[1], out[0]);   // closes s and in[1]: the command sees EOF
     close(out[0]);
-    // The agent hung up first: the command gets 3 s to leave on its EOF, then TERM, then KILL.
-    int st = 0, left_ms = ended == 0 ? -1 : 6000;
+    (void)ended;
+    // Either end is done (it closed stdout, or the agent hung up): 3 s to leave on its EOF, then TERM, then KILL.
+    int st = 0, left_ms = 6000;
     for (;;) {
         pid_t w = waitpid(pid, &st, left_ms < 0 ? 0 : WNOHANG);
         if (w == pid || (w < 0 && errno != EINTR)) break;

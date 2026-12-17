@@ -297,6 +297,12 @@ int main(void) {
     time_t t0 = time(NULL);
     run(cmd, 0, out, sizeof out);
     assert(strstr(out, "rc=143") && time(NULL) - t0 < 10);
+    // So is one that closes its stdout and stays.
+    reset();
+    snprintf(cmd, sizeof cmd, "%s build/sr/tfa-acp sh -c 'exec sleep 60 >&-'; echo rc=$?", env);
+    t0 = time(NULL);
+    run(cmd, 0, out, sizeof out);
+    assert(strstr(out, "rc=143") && time(NULL) - t0 < 10 && count(frames, "\"shell:end\"") == 1);
     printf("ok tfa-acp pipe: both ways, exit code, refusal, missing command, 3 MB, stuck agent\n");
 
     // 1. PNG on a TTY → open/data/end, ok, silent, rc 0.

@@ -470,7 +470,12 @@ void shell_relay_service(shell_relay_t *r, const struct pollfd *pfds, size_t fir
         for (int i = 0; i < SHELL_MAX_STREAMS; i++) {
             shell_stream_t *s = &r->streams[i];
             if (s->fd != p->fd || s->fd == WS_INVALID_FD) continue;
-            if (p->revents & POLLOUT) { fetch_flush(s); if (s->fd == WS_INVALID_FD) break; }
+            if (p->revents & POLLOUT) {
+                uint32_t id = s->id; int open = s->state == ST_FETCH;
+                fetch_flush(s);
+                // The client died mid-write: the backend still holds the stream (a pipe has no deadline there).
+                if (s->fd == WS_INVALID_FD) { if (open) (void)send_abort(r, id); break; }
+            }
             if (p->revents & (POLLIN | POLLHUP | POLLERR)) {
                 // Waiting for the backend: only a full hang-up matters (client gone).
                 if (s->state == ST_WAIT) { if (p->revents & (POLLHUP | POLLERR)) stream_free(s); }
