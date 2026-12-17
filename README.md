@@ -161,6 +161,13 @@ curl, no TLS handshake per call. The backend accepts a stream only with the
 RUN's own token (`TODOFORAI_API_TOKEN`) for a block that is still running on
 this device. See `shell_relay.h`.
 
+**`tfa-acp COMMAND [ARG]...`** (Linux, macOS) runs an [ACP](https://agentclientprotocol.com)
+agent installed on this machine, e.g. `tfa-acp agy acp`, with plain pipes (no PTY) and
+relays its stdin/stdout to the TODOforAI agent of the run as a `pipe` stream. It is a
+dumb pipe: the protocol is spoken at the other end. The local agent stays signed in as
+the machine's user; its login never leaves the machine. stderr and the exit code are
+the run's own.
+
 ### `tfa-cat` — cat for AI agents that shows images and PDFs to the model
 
 A terminal can't carry an image to an LLM: raw PNG bytes in a PTY are noise,

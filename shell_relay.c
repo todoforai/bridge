@@ -133,7 +133,10 @@ static void fetch_flush(shell_stream_t *s) {
         if (w <= 0) { stream_free(s); return; }
         off += (size_t)w;
     }
-    if (off) { memmove(s->outq, s->outq + off, s->outq_len - off); s->outq_len -= off; s->deadline_ms = ws_monotonic_ms() + SHELL_IDLE_MS; }
+    if (off) {
+        memmove(s->outq, s->outq + off, s->outq_len - off); s->outq_len -= off;
+        if (!s->pipe || s->state == ST_FLUSH) s->deadline_ms = ws_monotonic_ms() + SHELL_IDLE_MS;
+    }
     if (s->state == ST_FLUSH && !s->outq_len) stream_free(s);
 }
 
@@ -210,7 +213,9 @@ void shell_relay_fill_pfds(shell_relay_t *r, struct pollfd *pfds, size_t *n, siz
 #endif
         // Backed-up channel: stop reading an attach (the client blocks) instead
         // of buffering. A live stream is always read (it drops lines instead).
-        short ev = s->state == ST_WAIT || (busy && s->state == ST_STREAM && !s->live) ? 0 : POLLIN;
+        // An open pipe likewise (its process blocks on stdout).
+        int up = (s->state == ST_STREAM && !s->live) || (s->pipe && s->ready && s->state == ST_FETCH);
+        short ev = s->state == ST_WAIT || (busy && up) ? 0 : POLLIN;
         if (s->outq_len) ev |= POLLOUT;
         pfds[*n].fd = s->fd; pfds[*n].events = ev; pfds[*n].revents = 0; (*n)++;
     }
@@ -324,9 +329,10 @@ static void open_stream(shell_relay_t *r, shell_stream_t *s, const char *hdr, si
         size_t vl = 0;
         if (!json_get_str_decoded(hdr, len, keys[i], vals[i], sizeof vals[i], &vl)) vals[i][0] = '\0';
     }
-    s->fetch = strcmp(vals[0], "fetch") == 0;
+    s->pipe = strcmp(vals[0], "pipe") == 0;
+    s->fetch = s->pipe || strcmp(vals[0], "fetch") == 0;
     s->cli = strcmp(vals[0], "cli") == 0;
-    int needs_ref = s->fetch || strcmp(vals[0], "put") == 0;   // put: stdin replaces `ref`
+    int needs_ref = (s->fetch && !s->pipe) || strcmp(vals[0], "put") == 0;   // put: stdin replaces `ref`
     if (!vals[0][0] || !vals[1][0] || !vals[2][0] || !vals[3][0] || (needs_ref && !vals[7][0])) { fail(s, "bad request"); return; }
     if (!r->ready || !r->ready(r->ctx)) { fail(s, "bridge is not connected to the backend"); return; }
     s->live = strcmp(vals[0], "live") == 0;
@@ -389,7 +395,10 @@ static void on_readable(shell_relay_t *r, shell_stream_t *s) {
     }
     if (s->fetch && s->state != ST_HDR) {
         // A fetch client only reads; EOF/RST from it = it gave up (killed, ^C).
-        if (n > 0) return;
+        // An open pipe's bytes go up; its EOF is its process ending.
+        if (n > 0) {
+            if (!s->pipe || !s->ready || s->state != ST_FETCH || send_data(r, s, raw, (size_t)n) == 0) return;
+        }
         if (s->state == ST_FETCH) (void)send_abort(r, s->id);
         stream_free(s);
         return;
@@ -497,7 +506,7 @@ void shell_relay_on_close(shell_relay_t *r, const char *payload, size_t len) {
         if (s->fd == WS_INVALID_FD || s->id != (uint32_t)id) continue;
         char err[200]; size_t el = 0;
         int has_err = json_get_str_decoded(payload, len, "error", err, sizeof err, &el);
-        if (s->state == ST_FETCH) fetch_finish(s, has_err ? err : (s->ready && s->got != s->size ? "short body" : NULL));
+        if (s->state == ST_FETCH) fetch_finish(s, has_err ? err : (s->ready && !s->pipe && s->got != s->size ? "short body" : NULL));
         else if (s->state == ST_WAIT) reply(s, has_err ? err : NULL);
         else if (s->state != ST_DRAIN && s->state != ST_FLUSH) fail(s, has_err ? err : "closed by the backend");
         return;
@@ -517,6 +526,12 @@ static shell_stream_t *fetch_stream(shell_relay_t *r, const char *payload, size_
 void shell_relay_on_ready(shell_relay_t *r, const char *payload, size_t len) {
     shell_stream_t *s = fetch_stream(r, payload, len);
     if (!s || s->ready) return;
+    if (s->pipe) {   // open: no size, no deadline — it lives until one side closes
+        s->ready = 1;
+        s->deadline_ms = 0;
+        if (fetch_push(s, "ok\n", 3) != 0) { (void)send_abort(r, s->id); stream_free(s); }
+        return;
+    }
     long size = -1;
     char mime[128]; size_t ml = 0;
     if (!json_get_long(payload, len, "size", &size) || size < 0 || size > SHELL_FETCH_MAX - 256) { (void)send_abort(r, s->id); fetch_finish(s, "bad answer from the backend"); return; }
@@ -538,7 +553,8 @@ void shell_relay_on_data(shell_relay_t *r, const char *payload, size_t len) {
     static uint8_t raw[SHELL_DATA_CHUNK + 64];
     size_t n = b64_decode(b64, bl, raw, sizeof raw);
     if (!n) return;
-    if (s->got + (long)n > s->size || fetch_push(s, raw, n) != 0) { (void)send_abort(r, s->id); stream_free(s); return; }
+    if ((!s->pipe && s->got + (long)n > s->size) || fetch_push(s, raw, n) != 0) { (void)send_abort(r, s->id); stream_free(s); return; }
+    if (s->pipe) return;
     s->got += (long)n;
     s->deadline_ms = ws_monotonic_ms() + SHELL_IDLE_MS;
 }
@@ -664,3 +680,46 @@ int shell_client_fetch_head(ws_fd_t fd, long *size, char *mime, size_t mime_cap,
     snprintf(err, err_cap, "%s", strncmp(line, "error: ", 7) == 0 ? line + 7 : (n ? line : "no answer from the bridge daemon"));
     return -1;
 }
+
+#ifndef _WIN32
+int shell_client_pump(ws_fd_t fd, int in_fd, int out_fd) {
+    enum { CAP = 64 * 1024 };
+    static char down[CAP], up[CAP];   // socket → in_fd, out_fd → socket
+    size_t dn = 0, un = 0;
+    int sock_eof = 0, out_eof = 0, rc = -1;
+    sr_blocking(fd, 0); sr_blocking(in_fd, 0); sr_blocking(out_fd, 0);
+    for (;;) {
+        if (out_eof && !un) { rc = 0; break; }        // the process is done and all of it is sent
+        if (sock_eof && (!dn || in_fd < 0)) break;    // the other end is gone
+        struct pollfd p[4] = {
+            { .fd = !sock_eof && dn < CAP ? fd : -1, .events = POLLIN },
+            { .fd = dn ? in_fd : -1, .events = POLLOUT },
+            { .fd = !out_eof && un < CAP ? out_fd : -1, .events = POLLIN },
+            { .fd = un ? fd : -1, .events = POLLOUT },
+        };
+        if (poll(p, 4, -1) < 0) { if (errno == EINTR) continue; break; }
+        if (p[0].revents) {
+            sr_ssize r = sr_recv(fd, down + dn, CAP - dn);
+            if (r > 0) dn += (size_t)r; else if (r == 0 || !sr_would_block()) sock_eof = 1;
+            if (in_fd < 0) dn = 0;   // it closed stdin: nobody reads this
+        }
+        if (p[1].revents) {
+            ssize_t w = write(in_fd, down, dn);
+            if (w > 0) { memmove(down, down + w, dn - (size_t)w); dn -= (size_t)w; }
+            else if (w < 0 && !sr_would_block()) { close(in_fd); in_fd = -1; dn = 0; }
+        }
+        if (p[2].revents) {
+            ssize_t r = read(out_fd, up + un, CAP - un);
+            if (r > 0) un += (size_t)r; else if (r == 0 || !sr_would_block()) out_eof = 1;
+        }
+        if (p[3].revents) {
+            sr_ssize w = sr_send(fd, up, un);
+            if (w > 0) { memmove(up, up + w, un - (size_t)w); un -= (size_t)w; }
+            else if (w < 0 && !sr_would_block()) break;
+        }
+    }
+    if (in_fd >= 0) close(in_fd);
+    sr_close(fd);
+    return rc;
+}
+#endif

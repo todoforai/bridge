@@ -4854,6 +4854,7 @@ int bridge_main(int argc, char **argv) {
         a0 = a0 ? a0 + 1 : (argc ? argv[0] : "");
         if (strcmp(a0, "tfa-cat") == 0) return cmd_cat(argc, argv);
         if (strcmp(a0, "tfa-skill") == 0) return cmd_skill(argc, argv);
+        if (strcmp(a0, "tfa-acp") == 0) return cmd_acp(argc, argv);
         if (strcmp(a0, "adb") == 0) return cmd_adb(argc, argv);
         if (bridge_cli_builtin(a0)) return cmd_cli(a0, argc, argv);
     }
@@ -5095,6 +5096,7 @@ int bridge_main(int argc, char **argv) {
 #ifndef _WIN32
     bridge_link_tool(bridge_jobs_self_path(), "tools/bin", "tfa-cat", 1);   // on PATH for every RUN
     bridge_link_tool(bridge_jobs_self_path(), "tools/bin", "tfa-skill", 1);
+    bridge_link_tool(bridge_jobs_self_path(), "tools/bin", "tfa-acp", 1);
     bridge_link_tool(bridge_jobs_self_path(), "tools/bin", "adb", 0);       // phones by name; else the real adb
     // Built-in tfa-* CLIs run the deployed backend's code, so they are always current:
     // agent shells get them from bin/shims (first on their PATH), ahead of any stale

@@ -43,6 +43,12 @@ static int cli_refuse, cli_opens;
 static int cli_waits;   // SHELL_WAITs before the answer (a long command)
 static long cli_wait_id = -1;   // refuse the Nth round: CLOSE {error} right at OPEN (a backend without `cli`)
 
+// pipe (tfa-acp): READY at OPEN (or CLOSE {pipe_refuse}), then pipe_in down; CLOSE once
+// pipe_expect bytes came up (0: the client ends it).
+static long pipe_open_id = -1, pipe_id = -1;
+static const char *pipe_in, *pipe_refuse;
+static size_t pipe_in_len, pipe_expect, pipe_up;
+
 static int fake_send(void *ctx, const char *json, size_t len) {
     (void)ctx;
     if (!connected) return -1;
@@ -54,6 +60,16 @@ static int fake_send(void *ctx, const char *json, size_t len) {
         const char *p = NULL; size_t pl = 0;
         json_get_obj(json, len, "payload", &p, &pl);
         json_get_long(p, pl, "streamId", &fetch_id);
+    }
+    if (strstr(json, "\"shell:open\"") && strstr(json, "\"kind\":\"pipe\"")) {
+        const char *p = NULL; size_t pl = 0;
+        json_get_obj(json, len, "payload", &p, &pl);
+        json_get_long(p, pl, "streamId", &pipe_open_id);
+    }
+    if (strstr(json, "\"shell:data\"") && pipe_id > 0) {
+        const char *b = strstr(json, "\"b64\":\"") + 7, *e = strchr(b, '"');
+        static uint8_t tmp[SHELL_DATA_CHUNK + 64];
+        pipe_up += b64_decode(b, (size_t)(e - b), tmp, sizeof tmp);
     }
     if (strstr(json, "\"shell:open\"") && strstr(json, "\"kind\":\"cli\"")) {
         const char *p = NULL; size_t pl = 0;
@@ -89,6 +105,29 @@ static void pump(int ms) {
             ? snprintf(c, sizeof c, "{\"streamId\":%ld,\"error\":\"%s\"}", reply_after_end, reply_err)
             : snprintf(c, sizeof c, "{\"streamId\":%ld}", reply_after_end);
         reply_after_end = -1;
+        shell_relay_on_close(&R, c, (size_t)cn);
+    }
+    if (pipe_open_id > 0) {
+        static char c[SHELL_DATA_CHUNK * 2 + 128];
+        long id = pipe_open_id; pipe_open_id = -1;
+        if (pipe_refuse) { int cn = snprintf(c, sizeof c, "{\"streamId\":%ld,\"error\":\"%s\"}", id, pipe_refuse); shell_relay_on_close(&R, c, (size_t)cn); }
+        else {
+            int cn = snprintf(c, sizeof c, "{\"streamId\":%ld}", id);
+            shell_relay_on_ready(&R, c, (size_t)cn);
+            for (size_t off = 0; off < pipe_in_len; off += SHELL_DATA_CHUNK) {
+                size_t n = pipe_in_len - off < SHELL_DATA_CHUNK ? pipe_in_len - off : SHELL_DATA_CHUNK;
+                int h = snprintf(c, sizeof c, "{\"streamId\":%ld,\"b64\":\"", id);
+                size_t bl = b64_encode((const uint8_t *)pipe_in + off, n, c + h, sizeof c - (size_t)h - 4);
+                memcpy(c + h + bl, "\"}", 3);
+                shell_relay_on_data(&R, c, (size_t)h + bl + 2);
+            }
+            pipe_id = id;
+        }
+    }
+    if (pipe_id > 0 && pipe_expect && pipe_up >= pipe_expect) {
+        char c[64];
+        int cn = snprintf(c, sizeof c, "{\"streamId\":%ld}", pipe_id);
+        pipe_id = -1;
         shell_relay_on_close(&R, c, (size_t)cn);
     }
     if (cli_refuse_id > 0) {
@@ -180,6 +219,7 @@ static void reset(void) {
     frames_len = 0; frames[0] = 0; reply_err = NULL; connected = 1; busy = 0;
     fetch_body = fetch_err = NULL; fetch_len = 0; fetch_attach = 0;
     cli_n = cli_i = 0; cli_refuse = cli_opens = 0; cli_waits = 0; cli_wait_id = -1;
+    pipe_open_id = pipe_id = -1; pipe_in = pipe_refuse = NULL; pipe_in_len = pipe_expect = pipe_up = 0;
 }
 
 // Queue one backend answer for a `cli` round: the reply line + `rest`.
@@ -196,7 +236,7 @@ int main(void) {
     snprintf(env, sizeof env, "env -u TODOFORAI_MESSAGE_ID -u TODOFORAI_MODEL_ID -u TODOFORAI_AGENT_SETTINGS_ID -u TODOFORAI_PROJECT_ID -u TODOFORAI_FRONTEND_ID TODOFORAI_BRIDGE_PORT=%u TODOFORAI_API_TOKEN=dst_x TODOFORAI_TODO_ID=T1 TODOFORAI_BLOCK_ID=B1 ", R.port);
     char cmd[2048];
     static char out[1 << 20], dec[24 << 20];
-    assert(system("mkdir -p build/sr && cd build/sr && ln -sf ../todoforai-bridge tfa-cat && ln -sf ../todoforai-bridge tfa-skill"
+    assert(system("mkdir -p build/sr && cd build/sr && ln -sf ../todoforai-bridge tfa-cat && ln -sf ../todoforai-bridge tfa-skill && ln -sf ../todoforai-bridge tfa-acp"
                   " && printf '\\211PNG\\r\\n\\032\\n0123456789' > a.png && printf 'hello\\n' > t.txt"
                   " && head -c 3000000 /dev/urandom > big.bin && (printf '%%PDF-1.4\\n'; cat big.bin) > big.pdf"
                   " && (printf '%%PDF-1.4\\n'; head -c 21000000 /dev/zero) > huge.pdf"
@@ -217,6 +257,47 @@ int main(void) {
                   " && printf -- '---\\nname: open\\n' > .claude/skills/open/SKILL.md"
                   // A home skill beats a same-named one up the cwd.
                   " && mkdir -p home/.claude/skills/demo && printf -- '---\\n---\\nhome demo\\n' > home/.claude/skills/demo/SKILL.md") == 0);
+
+    // pipe: the agent's bytes reach the command's stdin, its stdout comes back; the agent closes → EOF → it exits.
+    reset(); pipe_in = "ping\n"; pipe_in_len = 5; pipe_expect = 5;
+    snprintf(cmd, sizeof cmd, "%s build/sr/tfa-acp cat; echo rc=$?", env);
+    run(cmd, 1, out, sizeof out);
+    assert(strstr(out, "rc=0") && !strstr(out, "ping"));   // on a PTY, and still no echo: real pipes
+    assert(strstr(frames, "\"kind\":\"pipe\"") && strstr(frames, "\"name\":\"cat\"") && strstr(frames, "\"token\":\"dst_x\""));
+    assert(decoded(dec, sizeof dec) == 5 && !memcmp(dec, "ping\n", 5));
+    assert(shell_relay_stream_count(&R) == 0);
+    // The command ends on its own: END goes up, its exit code and stderr are the run's.
+    reset(); pipe_in = "hi\n"; pipe_in_len = 3;
+    snprintf(cmd, sizeof cmd, "%s build/sr/tfa-acp sh -c 'read l; echo \"got $l\"; echo oops >&2; exit 7'; echo rc=$?", env);
+    run(cmd, 0, out, sizeof out);
+    assert(strstr(out, "rc=7") && strstr(out, "oops") && !strstr(out, "got hi"));
+    assert(decoded(dec, sizeof dec) == 7 && !memcmp(dec, "got hi\n", 7) && count(frames, "\"shell:end\"") == 1);
+    assert(shell_relay_stream_count(&R) == 0);
+    // Refused by the backend: the command never starts.
+    reset(); pipe_refuse = "no running command for this block";
+    snprintf(cmd, sizeof cmd, "%s build/sr/tfa-acp touch build/sr/ran; echo rc=$?", env);
+    run(cmd, 0, out, sizeof out);
+    assert(strstr(out, "tfa-acp: no running command for this block") && strstr(out, "rc=1") && access("build/sr/ran", F_OK) != 0);
+    reset();
+    snprintf(cmd, sizeof cmd, "%s build/sr/tfa-acp no-such-agent-xyz; echo rc=$?", env);
+    run(cmd, 0, out, sizeof out);
+    assert(strstr(out, "tfa-acp: no-such-agent-xyz:") && strstr(out, "rc=127"));
+    // 3 MB each way, byte-exact (bounded buffers on both hops).
+    {
+        FILE *f = fopen("build/sr/big.bin", "rb"); static char big[3000000];
+        assert(f && fread(big, 1, sizeof big, f) == sizeof big); fclose(f);
+        reset(); pipe_in = big; pipe_in_len = sizeof big; pipe_expect = sizeof big;
+        snprintf(cmd, sizeof cmd, "%s build/sr/tfa-acp cat; echo rc=$?", env);
+        run(cmd, 0, out, sizeof out);
+        assert(strstr(out, "rc=0") && decoded(dec, sizeof dec) == sizeof big && !memcmp(dec, big, sizeof big));
+    }
+    // An agent that ignores EOF is told to leave (TERM after 3 s).
+    reset(); pipe_in = "x\n"; pipe_in_len = 2; pipe_expect = 2;
+    snprintf(cmd, sizeof cmd, "%s build/sr/tfa-acp sh -c 'head -c 2; exec sleep 60 <&-'; echo rc=$?", env);
+    time_t t0 = time(NULL);
+    run(cmd, 0, out, sizeof out);
+    assert(strstr(out, "rc=143") && time(NULL) - t0 < 10);
+    printf("ok tfa-acp pipe: both ways, exit code, refusal, missing command, 3 MB, stuck agent\n");
 
     // 1. PNG on a TTY → open/data/end, ok, silent, rc 0.
     reset();

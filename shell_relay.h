@@ -23,6 +23,10 @@
 // (a request line with argv, then its inputs), write side kept open, answered
 // like a fetch with "data <size> <mime>\n" + the reply. The command itself runs
 // in the backend, so it changes without a bridge release.
+// A `pipe` (`tfa-acp`, POSIX) is a fetch without a size: {"kind":"pipe","name":<command>}\n,
+// answered "ok\n" once the backend took it (SHELL_READY), then raw bytes both ways
+// (SHELL_DATA each way) until either side closes. It has no deadline while open: it
+// ends with its client, the backend's SHELL_CLOSE, or the backend connection.
 // An attach declares `size`; anything but exactly that many bytes before EOF
 // (a killed client, a shrinking file) is aborted and stored nowhere. Every
 // state has a deadline, so a stuck or hostile local client can't pin a slot.
@@ -67,6 +71,7 @@ typedef struct {
     int live;              // kind == "live"
     int fetch;             // kind == "fetch"; a cli once its request is sent
     int cli;               // kind == "cli": sized request up, then answered like a fetch
+    int pipe;              // kind == "pipe": a fetch with no size; once READY, bytes flow both ways until either side closes
     int replied;           // the error line is out; only the client's EOF is awaited
     char hdr[SHELL_HDR_CAP];
     size_t hdr_len;
@@ -136,6 +141,12 @@ ws_fd_t shell_client_open(const char *kind, const char *name, const char *mime, 
 int shell_client_fetch_head(ws_fd_t fd, long *size, char *mime, size_t mime_cap, char *err, size_t err_cap);
 // Blocking read with the SHELL_IDLE_MS timeout. >0 bytes, 0 EOF, -1 error.
 long shell_client_recv(ws_fd_t fd, void *p, size_t n);
+#ifndef _WIN32
+// `pipe` (after fetch_head returned 0): socket → in_fd and out_fd → socket until
+// out_fd ends (0: everything it wrote was sent) or the socket does (-1). Closes
+// the socket and in_fd; out_fd stays the caller's.
+int shell_client_pump(ws_fd_t fd, int in_fd, int out_fd);
+#endif
 // Half-close, then read the daemon's reply. NULL = ok, else the reason (in err).
 const char *shell_client_finish(ws_fd_t fd, int timeout_ms, char *err, size_t err_cap);
 // Blocking send of all bytes. 0 / -1.

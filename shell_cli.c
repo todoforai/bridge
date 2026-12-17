@@ -32,6 +32,7 @@ typedef int sh_ssize;
 #else
 #  include <signal.h>
 #  include <sys/stat.h>
+#  include <sys/wait.h>
 #  include <unistd.h>
 #  define sh_read(fd, b, n)  read(fd, b, n)
 #  define sh_write(fd, b, n) write(fd, b, n)
@@ -92,6 +93,63 @@ int cmd_live(int argc, char **argv) {
     }
     if (s != WS_INVALID_FD) shell_client_close(s);   // daemon flushes the last lines
     return out_ok ? 0 : 141;  // 128+SIGPIPE, what cat reports under pipefail
+}
+
+// ── `tfa-acp` — a local agent's stdio (ACP: JSON-RPC lines) as a pipe to the TODOforAI agent ──
+// `tfa-acp agy acp`: runs the command with plain pipes (no PTY: nothing echoes,
+// nothing rewrites newlines) and relays its stdin/stdout through the daemon as a
+// `pipe` stream. It knows nothing of the protocol; the agent speaks it. The
+// command's stderr stays this RUN's output, its exit code this command's.
+int cmd_acp(int argc, char **argv) {
+    if (argc >= 2 && (!strcmp(argv[1], "-V") || !strcmp(argv[1], "--version"))) { printf("tfa-acp %s\n", BRIDGE_VERSION); return 0; }
+    if (argc < 2 || !strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) {
+        fprintf(argc < 2 ? stderr : stdout,
+                "Usage: tfa-acp COMMAND [ARG]...\n"
+                "Runs an ACP agent on this machine (e.g. `tfa-acp agy acp`) and connects its\n"
+                "stdin/stdout to the TODOforAI agent of this run. It stays signed in as you:\n"
+                "its login never leaves this machine.\n");
+        return argc < 2 ? 2 : 0;
+    }
+#ifdef _WIN32
+    fprintf(stderr, "tfa-acp: not available on Windows yet\n");
+    return 1;
+#else
+    char err[256], mime[8]; long size = 0;
+    ws_fd_t s = shell_client_open("pipe", argv[1], NULL, -1, NULL, 0, err, sizeof err);
+    if (s == WS_INVALID_FD || shell_client_fetch_head(s, &size, mime, sizeof mime, err, sizeof err) != 0) {
+        fprintf(stderr, "tfa-acp: %s\n", s == WS_INVALID_FD || *err ? err : "bad answer from the bridge daemon");
+        if (s != WS_INVALID_FD) shell_client_close(s);
+        return 1;
+    }
+    int in[2], out[2];
+    if (pipe(in) != 0 || pipe(out) != 0) { perror("tfa-acp: pipe"); return 1; }
+    signal(SIGPIPE, SIG_IGN);   // the command closing its stdin is an EPIPE, not our death
+    pid_t pid = fork();
+    if (pid < 0) { perror("tfa-acp: fork"); return 1; }
+    if (pid == 0) {
+        signal(SIGPIPE, SIG_DFL);
+        dup2(in[0], 0); dup2(out[1], 1);
+        close(in[0]); close(in[1]); close(out[0]); close(out[1]); shell_client_close(s);
+        execvp(argv[1], argv + 1);
+        fprintf(stderr, "tfa-acp: %s: %s\n", argv[1], strerror(errno));
+        _exit(errno == ENOENT ? 127 : 126);
+    }
+    close(in[0]); close(out[1]);
+    int ended = shell_client_pump(s, in[1], out[0]);   // closes s and in[1]: the command sees EOF
+    close(out[0]);
+    // The agent hung up first: the command gets 3 s to leave on its EOF, then TERM, then KILL.
+    int st = 0, left_ms = ended == 0 ? -1 : 6000;
+    for (;;) {
+        pid_t w = waitpid(pid, &st, left_ms < 0 ? 0 : WNOHANG);
+        if (w == pid || (w < 0 && errno != EINTR)) break;
+        if (left_ms < 0) continue;
+        if (left_ms == 3000) kill(pid, SIGTERM);
+        if (left_ms == 0) { kill(pid, SIGKILL); left_ms = -1; continue; }
+        usleep(50 * 1000);
+        left_ms -= 50;
+    }
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+#endif
 }
 
 // ── `tfa-cat` — cat, except media printed to the agent's terminal reaches the model ──
