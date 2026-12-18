@@ -72,7 +72,8 @@ const char *bridge_pty_resolve_shell(const char *shell) {
     return default_shell("/bin/bash", "/usr/bin/bash");
 }
 
-int bridge_pty_spawn(bridge_pty_t *p, const char *shell, const char *cwd, int no_echo) {
+static int spawn_child(bridge_pty_t *p, const char *shell, const char *cwd, int no_echo,
+                       void (*child)(void *), void *ctx) {
     shell = bridge_pty_resolve_shell(shell);
     spawn_env_init();
     // Pre-build termios so the slave starts in the desired mode. Setting echo
@@ -187,6 +188,7 @@ int bridge_pty_spawn(bridge_pty_t *p, const char *shell, const char *cwd, int no
         // that can't be applied is fatal — running unconfined would silently
         // void the policy.
         if (bridge_policy_jail_child() != 0) _exit(3);
+        if (child) { child(ctx); _exit(126); }
         // bash: skip /etc/profile + ~/.bashrc — the rc files (prompt helpers,
         // nvm/conda init, …) cost tens to hundreds of ms per one-shot RUN and
         // the wrapper sets everything it needs (PS1/PS2/PATH/pagers) itself.
@@ -201,6 +203,14 @@ int bridge_pty_spawn(bridge_pty_t *p, const char *shell, const char *cwd, int no
     p->child_pid = pid;
     p->alive = 1;
     return 0;
+}
+
+int bridge_pty_spawn(bridge_pty_t *p, const char *shell, const char *cwd, int no_echo) {
+    return spawn_child(p, shell, cwd, no_echo, NULL, NULL);
+}
+
+int bridge_pty_spawn_child(bridge_pty_t *p, const char *cwd, void (*child)(void *), void *ctx) {
+    return spawn_child(p, NULL, cwd, 1, child, ctx);
 }
 
 int bridge_pty_spawn_detached(const char *shell, const char *cmd, const char *cwd) {

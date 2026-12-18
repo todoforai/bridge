@@ -30,6 +30,11 @@ typedef struct {
     int    alive;
 } bridge_pty_t;
 
+#ifndef _WIN32
+// Run after cwd, environment and the same policy jail as a shell. Must exec or exit.
+int bridge_pty_spawn_child(bridge_pty_t *p, const char *cwd, void (*child)(void *), void *ctx);
+#endif
+
 // Resolve the shell for both spawn paths and device identity. NULL selects
 // $BRIDGE_SHELL, then /bin/bash → /usr/bin/bash → /bin/sh on POSIX.
 // Windows:

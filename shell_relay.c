@@ -144,6 +144,7 @@ static void fetch_flush(shell_stream_t *s) {
 // then close once written. Mid-body (`err` set): close now, the client sees
 // fewer bytes than announced.
 static void fetch_finish(shell_stream_t *s, const char *err) {
+    if (s->pipe && !s->ready && !err) err = "pipe closed before authorization";
     if (s->ready && err) { stream_free(s); return; }
     if (!s->ready) {
         char line[256];
@@ -365,22 +366,38 @@ static void open_stream(shell_relay_t *r, shell_stream_t *s, const char *hdr, si
     s->deadline_ms = ws_monotonic_ms() + (s->live ? SHELL_LIVE_IDLE_MS : SHELL_IDLE_MS);
 }
 
-static void on_accept(shell_relay_t *r) {
-    ws_fd_t fd = accept(r->listen_fd, NULL, NULL);
-    if (fd == WS_INVALID_FD) return;
+static shell_stream_t *register_stream(shell_relay_t *r, ws_fd_t fd) {
     sr_cloexec(fd); sr_blocking(fd, 0);
 #if defined(SO_NOSIGPIPE)
     { int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }  // macOS: no MSG_NOSIGNAL
 #endif
     shell_stream_t *s = NULL;
     for (int i = 0; i < SHELL_MAX_STREAMS; i++) if (r->streams[i].fd == WS_INVALID_FD) { s = &r->streams[i]; break; }
-    if (!s) { (void)sr_send(fd, "error: bridge busy\n", 19); sr_close(fd); return; }
+    if (!s) return NULL;
     memset(s, 0, sizeof *s);
     s->fd = fd;
     s->state = ST_HDR;
     s->deadline_ms = ws_monotonic_ms() + SHELL_HDR_MS;
     s->id = r->next_id++;
     if (r->next_id == 0 || r->next_id > 0x7fffffffu) r->next_id = 1;
+    return s;
+}
+
+#ifndef _WIN32
+// The child speaks the same header/READY handshake as a CLI, without TCP.
+int shell_relay_pair(shell_relay_t *r, int pair[2], uint32_t *id) {
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) return -1;
+    shell_stream_t *s = register_stream(r, pair[0]);
+    if (!s) { close(pair[0]); close(pair[1]); errno = EBUSY; return -1; }
+    *id = s->id;
+    return 0;
+}
+#endif
+
+static void on_accept(shell_relay_t *r) {
+    ws_fd_t fd = accept(r->listen_fd, NULL, NULL);
+    if (fd == WS_INVALID_FD) return;
+    if (!register_stream(r, fd)) { (void)sr_send(fd, "error: bridge busy\n", 19); sr_close(fd); }
 }
 
 static void on_readable(shell_relay_t *r, shell_stream_t *s) {
@@ -596,14 +613,10 @@ int shell_client_send_lossy(ws_fd_t fd, const void *p, size_t n) {
 #endif
 }
 
-ws_fd_t shell_client_open(const char *kind, const char *name, const char *mime, long size,
-                          const char *ref, int tty, char *err, size_t err_cap) {
-    const char *port_s = getenv("TODOFORAI_BRIDGE_PORT");
+static int send_header(ws_fd_t fd, const char *kind, const char *name, const char *mime, long size,
+                       const char *ref, int tty, char *err, size_t err_cap) {
     const char *tok = getenv("TODOFORAI_API_TOKEN"), *todo = getenv("TODOFORAI_TODO_ID");
     const char *blk = getenv("TODOFORAI_BLOCK_ID"), *msg = getenv("TODOFORAI_MESSAGE_ID");
-    long port = port_s ? strtol(port_s, NULL, 10) : 0;
-    if (port <= 0 || port > 65535) { snprintf(err, err_cap, "no TODOFORAI_BRIDGE_PORT (not a bridge shell, or the bridge needs a restart)"); return WS_INVALID_FD; }
-    if (!tok || !*tok || !todo || !*todo || !blk || !*blk) { snprintf(err, err_cap, "no TODOFORAI_API_TOKEN/TODO_ID/BLOCK_ID in this shell"); return WS_INVALID_FD; }
     char hdr[SHELL_HDR_CAP]; size_t u = 0;
     const char *keys[] = { "kind", "token", "todoId", "blockId", "messageId", "name", "mime", "ref" };
     const char *vals[] = { kind, tok, todo, blk, msg, name, mime, ref };
@@ -619,12 +632,34 @@ ws_fd_t shell_client_open(const char *kind, const char *name, const char *mime, 
         bad = json_emit_raw(hdr, sizeof hdr, &u, k, (size_t)kn) < 0;
     }
     if (!bad && tty) bad = json_emit_raw(hdr, sizeof hdr, &u, ",\"tty\":true", 11) < 0;
-    if (bad || json_emit_raw(hdr, sizeof hdr, &u, "}\n", 2) < 0) { snprintf(err, err_cap, "header too large"); return WS_INVALID_FD; }
+    if (bad || json_emit_raw(hdr, sizeof hdr, &u, "}\n", 2) < 0) { snprintf(err, err_cap, "header too large"); return -1; }
+    if (shell_client_send(fd, hdr, u) != 0) { snprintf(err, err_cap, "bridge daemon hung up"); return -1; }
+    return 0;
+}
+
+#ifndef _WIN32
+int shell_client_pipe(int fd, const char *name) {
+    char err[256] = "", mime[8]; long size;
+    if (!send_header(fd, "pipe", name, NULL, -1, NULL, 0, err, sizeof err) &&
+        !shell_client_fetch_head(fd, &size, mime, sizeof mime, err, sizeof err)) return 0;
+    fprintf(stderr, "spawn: %s\n", err);
+    return -1;
+}
+
+#endif
+ws_fd_t shell_client_open(const char *kind, const char *name, const char *mime, long size,
+                          const char *ref, int tty, char *err, size_t err_cap) {
+    const char *port_s = getenv("TODOFORAI_BRIDGE_PORT");
+    const char *tok = getenv("TODOFORAI_API_TOKEN"), *todo = getenv("TODOFORAI_TODO_ID");
+    const char *blk = getenv("TODOFORAI_BLOCK_ID");
+    long port = port_s ? strtol(port_s, NULL, 10) : 0;
+    if (port <= 0 || port > 65535) { snprintf(err, err_cap, "no TODOFORAI_BRIDGE_PORT (not a bridge shell, or the bridge needs a restart)"); return WS_INVALID_FD; }
+    if (!tok || !*tok || !todo || !*todo || !blk || !*blk) { snprintf(err, err_cap, "no TODOFORAI_API_TOKEN/TODO_ID/BLOCK_ID in this shell"); return WS_INVALID_FD; }
     ws_fd_t fd = ws_tcp_connect("127.0.0.1", (uint16_t)port, 1000, err, err_cap);
     if (fd == WS_INVALID_FD) { snprintf(err, err_cap, "bridge daemon not reachable on port %ld", port); return WS_INVALID_FD; }
     sr_cloexec(fd);
     sr_blocking(fd, 1);
-    if (shell_client_send(fd, hdr, u) != 0) { sr_close(fd); snprintf(err, err_cap, "bridge daemon hung up"); return WS_INVALID_FD; }
+    if (send_header(fd, kind, name, mime, size, ref, tty, err, err_cap)) { sr_close(fd); return WS_INVALID_FD; }
     // A stalled daemon (backend reconnecting) must not hang an upload forever.
 #ifdef _WIN32
     DWORD to = SHELL_IDLE_MS;

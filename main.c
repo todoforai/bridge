@@ -428,6 +428,8 @@ typedef struct {
     int       bg_awaiting;      // last awaitingInput reported (TASK_STATE)
     int64_t   bg_await_mark_ms; // last_active_ms when awaiting was reported: only PTY I/O after it ends the wait
     int       bg_killed;        // TASK_KILL received
+    uint32_t spawn_stream;
+    int64_t spawn_closed_ms;
     int64_t   bg_kill_at_ms;    // SIGKILL deadline after the ^C of a TASK_KILL; 0 = none
     int64_t   bg_started_wall;  // epoch ms, startedAt
     // Chat message + block of the RUN that became this task: echoed on every
@@ -2439,6 +2441,7 @@ static long forward_pty_output(edge_t *e, session_t *s) {
     if (n == 0) return n_read;
 #endif
 
+    if (s->spawn_stream) { ob_append(e, s, e->pty_buf, (size_t)n); return n_read; }
     int appended = 0;  // bytes already funneled into tail_buf by the drain
 
     if (s->draining_begin) {
@@ -2759,6 +2762,43 @@ static void send_keep_awake_state(edge_t *e) {
     if (n > 0 && e->identity_sent) (void)send_json(e, buf, (size_t)n);
 }
 
+#ifndef _WIN32
+typedef struct {
+    char command[1024], token[128], timezone[129];
+    const char *keys[24], *values[24];
+    int count, pair[2];
+} stdio_spawn_t;
+
+static void spawn_env(stdio_spawn_t *sp, const char *key, const char *value) {
+    if (sp->count >= 24) { sp->count = 25; return; }
+    sp->keys[sp->count] = key;
+    sp->values[sp->count++] = value;
+}
+
+static void exec_stdio(void *opaque) {
+    stdio_spawn_t *sp = opaque;
+    close(sp->pair[0]);
+    int fd = sp->pair[1];
+    for (int i = 0; i < sp->count; i++) {
+        const char *k = sp->keys[i], *v = sp->values[i];
+        if (*v ? setenv(k, v, 1) : unsetenv(k)) _exit(126);
+    }
+    char *argv[32] = {0}, *save = NULL;
+    int n = 0;
+    for (char *arg = strtok_r(sp->command, " ", &save); arg; arg = strtok_r(NULL, " ", &save)) {
+        if (n == 31) _exit(126);
+        argv[n++] = arg;
+    }
+    // Do not exec before the backend authorizes this exact pipe. stderr stays on the task PTY.
+    if (!n || shell_client_pipe(fd, argv[0]) || dup2(fd, 0) < 0 || dup2(fd, 1) < 0) _exit(126);
+    close(fd);
+    execvp(argv[0], argv);
+    int err = errno;
+    fprintf(stderr, "spawn: %s: %s\n", argv[0], strerror(err));
+    _exit(err == ENOENT ? 127 : 126);
+}
+#endif
+
 static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
     const char *type = NULL; size_t type_len = 0;
     if (!json_get_str(msg, msg_len, "type", &type, &type_len)) return 0;
@@ -2833,6 +2873,15 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
         }
 
         // Resolve / allocate session. Missing sessionId ⇒ spawn one-shot.
+        int native = 0;
+#ifndef _WIN32
+        stdio_spawn_t sp = {0};
+        const char *spec; size_t len, field_len;
+        if (bg_now && json_get_obj(msg, msg_len, "spawn", &spec, &len)) {
+            native = json_get_str_decoded(spec, len, "command", sp.command, sizeof sp.command, &field_len) && field_len &&
+                     json_get_str_decoded(spec, len, "token", sp.token, sizeof sp.token, &field_len) && field_len;
+        }
+#endif
         session_t *s = NULL;
         int created = 0;
         int adopted = 0;   // one-shot took a pre-warmed shell → wrapper needs `cd`
@@ -2913,8 +2962,14 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
             // Pre-warmed shell (pty_pool.h): already spawned + init'd at its
             // prompt; the wrapper below gets a `cd` prefix instead. cmd.exe
             // never adopts (different init dialect).
-            adopted = !s->cmd_mode && pty_pool_take(&s->pty);
-            if (!adopted && bridge_pty_spawn(&s->pty, DEFAULT_SHELL, spawn_cwd, /*no_echo=*/1) != 0) {
+            s->spawn_stream = 0;
+            s->spawn_closed_ms = 0;
+            if (native) {
+#ifndef _WIN32
+                s->pty = (bridge_pty_t){ .master_fd = -1 }; // defer until RUN metadata is validated
+#endif
+            } else adopted = !s->cmd_mode && pty_pool_take(&s->pty);
+            if (!native && !adopted && bridge_pty_spawn(&s->pty, DEFAULT_SHELL, spawn_cwd, /*no_echo=*/1) != 0) {
                 // OS pty/fd limits (macOS kern.tty.ptmx_max, RLIMIT_NOFILE)
                 // can be exhausted below our own session cap, so report both
                 // the reason and the tracked session count — a bare "failed to
@@ -2933,7 +2988,7 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
             // right behind it — the shell executes lines sequentially, so no
             // extra round-trip latency. Shells that ignore it (busybox-w32,
             // cmd) are still covered by the per-step begin drain.
-            if (!adopted) {
+            if (!native && !adopted) {
                 char init_line[BRIDGE_PTY_INIT_CAP];
                 size_t in_n = s->cmd_mode
                     ? build_init_line_cmd(init_line, sizeof init_line)
@@ -2981,7 +3036,7 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
             s->last_active_ms = monotonic_ms();
             s->one_shot = 1;
             created = 1;
-            fprintf(stderr, "PTY %s %s (run, one-shot)\n", adopted ? "adopted" : "spawned", s->session_id);
+            if (!native) fprintf(stderr, "PTY %s %s (run, one-shot)\n", adopted ? "adopted" : "spawned", s->session_id);
         } else {
             if (!is_valid_uuid(sid, sid_len)) { free(cmd); return send_error(e, NULL, 0, bid, bid_len, "INVALID_SESSION_ID", "sessionId must be a UUID"); }
             s = find_session(e, sid, sid_len);
@@ -3167,7 +3222,13 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
         if (e->identity_fd != WS_INVALID_FD) snprintf(cdpl_port, sizeof cdpl_port, "%u", (unsigned)e->identity_port);
         {
             size_t n = 0;
+#ifndef _WIN32
+            #define ADD_SPAWN_ENV(k, v) if (native) spawn_env(&sp, k, v)
+#else
+            #define ADD_SPAWN_ENV(k, v) ((void)0)
+#endif
             #define ID_APPEND(key, val) do { \
+                ADD_SPAWN_ENV(key, val); \
                 if ((val)[0]) { \
                     int r = snprintf(idenv + n, sizeof idenv - n, " %s=%s", (key), (val)); \
                     if (r < 0 || (size_t)r >= sizeof idenv - n) { free(cmd); RUN_FAIL_CLEANUP(); \
@@ -3198,6 +3259,7 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
                 if (pf && pf[0] && strcmp(pf, "default") != 0) ID_APPEND("TODOFORAI_PROFILE", pf);
             }
             #undef ID_APPEND
+            #undef ADD_SPAWN_ENV
         }
 
         // Wrap cmd in a brace group to capture $? and emit the per-step
@@ -3209,6 +3271,35 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
         // Adopted pool shell: it sits in the default cwd, so `cd` first.
         // cwd was stat-validated above; a vanish in between makes `exit 1`
         // kill the shell → reap → STEP_DONE code≠0.
+        char *wrapped = NULL;
+        int wn = 0;
+#ifndef _WIN32
+        if (native) {
+            spawn_env(&sp, "TODOFORAI_API_TOKEN", sp.token);
+            spawn_env(&sp, "TODOFORAI_AGENT_SETTINGS_ID", s->agent_settings_id);
+            spawn_env(&sp, "TODOFORAI_FRONTEND_ID", s->frontend_id);
+            spawn_env(&sp, "TODOFORAI_FRONTEND_KIND", s->frontend_kind);
+            spawn_env(&sp, "TODOFORAI_MESSAGE_ID", chat_message_id);
+            spawn_env(&sp, "TODOFORAI_BLOCK_ID", chat_block_id);
+            if (tz_len) memcpy(sp.timezone, tz, tz_len);
+            spawn_env(&sp, "TODOFORAI_TIMEZONE", sp.timezone);
+            free(cmd);
+            if (!*chat_block_id || !*s->todo_id || sp.count > 24 ||
+                shell_relay_pair(&e->shell, sp.pair, &s->spawn_stream)) {
+                RUN_FAIL_CLEANUP();
+                return send_error(e, NULL, 0, bid, bid_len, "SPAWN_FAILED", "cannot open stdio stream");
+            }
+            int rc = bridge_pty_spawn_child(&s->pty, s->cwd, exec_stdio, &sp);
+            close(sp.pair[1]);
+            if (rc) {
+                RUN_FAIL_CLEANUP();
+                return send_error(e, NULL, 0, bid, bid_len, "SPAWN_FAILED", "cannot spawn stdio child");
+            }
+            fprintf(stderr, "stdio child spawned %s (run, one-shot)\n", s->session_id);
+            s->draining_begin = 0;
+            goto running;
+        }
+#endif
         char cdpre[sizeof s->cwd * 4 + 32];
         cdpre[0] = '\0';
         char dshim[26 * 1024 * 4 + 2048];  // g_self ≤ 1023 (≤26×), each ' may become '\''
@@ -3275,9 +3366,8 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
                              + sizeof(e->subagent_token) + sizeof(s->agent_settings_id)
                              + sizeof(idenv) + sizeof(e->api_url)
                              + sizeof(fenv) + sizeof(cenv) + sizeof(tz_env) + strlen(cdpre) + strlen(dshim) + 384;
-        char *wrapped = malloc(wrapped_cap);
+        wrapped = malloc(wrapped_cap);
         if (!wrapped) { free(cmd); RUN_FAIL_CLEANUP(); return send_error(e, NULL, 0, bid, bid_len, "OOM", "out of memory"); }
-        int wn;
         if (s->cmd_mode) {
             // cmd.exe dialect. Two separate lines: %ERRORLEVEL% expands at
             // PARSE time, so it must sit on its own line to see the command's
@@ -3321,8 +3411,11 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
             return send_error(e, NULL, 0, bid, bid_len, "INTERNAL", "wrapper too large");
         }
 
+#ifndef _WIN32
+running: ;
+#endif
         int no_input_val = 0;
-        s->no_input = json_get_bool(msg, msg_len, "noInput", &no_input_val) && no_input_val;
+        s->no_input = native || (json_get_bool(msg, msg_len, "noInput", &no_input_val) && no_input_val);
 
         s->state = SESS_RUNNING;
         s->tail_len = 0;
@@ -3348,6 +3441,14 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
         // Type one `. '<base>.sh'` line (see RUN staging). cmd.exe has no
         // `.` and gets the wrapper typed; so does a Windows step whose
         // command could not be staged.
+        if (native) {
+            if (bg_handoff(e, s, "requested", 0)) {
+                bridge_pty_kill_tree(&s->pty);
+                send_step_done(e, s, 1, 126, 0);
+                run_finish(s);
+            }
+            return 0;
+        }
         const char *deliver = wrapped;
         size_t deliver_len = (size_t)wn;
         char srcline[RUN_PATH_CAP + 16];
@@ -4209,6 +4310,20 @@ static void service_sessions(edge_t *e) {
             bridge_pty_kill_tree(&s->pty);   // reap → TASK_EXIT
             continue;
         }
+#ifndef _WIN32
+        if (s->spawn_stream) {
+            int live = 0;
+            for (int j = 0; j < SHELL_MAX_STREAMS; j++) live |= e->shell.streams[j].id == s->spawn_stream;
+            if (!live && !s->spawn_closed_ms) s->spawn_closed_ms = now;
+            // Its stream is gone: 3 s to leave on EOF, then TERM once, then KILL.
+            if (s->spawn_closed_ms > 0 && now - s->spawn_closed_ms >= 3000) {
+                kill(s->pty.child_pid, SIGTERM);
+                s->bg_kill_at_ms = now + 3000;
+                s->spawn_closed_ms = -1;
+            }
+            continue;
+        }
+#endif
         // Not before the command starts: bytes typed while the shell is still
         // reading the wrapper line are consumed by its line reader (measured:
         // lost under Git Bash/ConPTY), and the file keeps them until then.
