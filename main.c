@@ -77,6 +77,9 @@ static void *memmem_compat(const void *h, size_t hl, const void *n, size_t nl) {
 #  include <pwd.h>          // getpwnam/getpwuid for ~user expansion
 #  include <signal.h>       // kill() for --kill takeover
 #  include <sys/file.h>     // flock
+#  ifdef __APPLE__
+#    include <libproc.h>      // proc_pidinfo: a --kill holder's parent
+#  endif
 #  include <sys/resource.h>
 #  include <unistd.h>
 #endif
@@ -4617,6 +4620,7 @@ static void bump_fd_limit(int want) {
 // for the same backend session slot. The OS releases it on exit (process
 // death, kill, segfault, …) so there's no stale-lock cleanup to maintain.
 // Returns 0 on success, -1 if another process holds it.
+#define BRIDGE_SERVED_BY_OTHER_APP "served by another app"   // the app matches this line
 #ifdef _WIN32
 // Windows: a named mutex is the flock equivalent — the kernel destroys the
 // object when the last handle closes, including on abnormal termination, so
@@ -4682,6 +4686,7 @@ static void device_lock_kill_owner(long pid) {
     WaitForSingleObject(h, 5000);
     CloseHandle(h);
 }
+static long device_lock_owner_app(const char *device_id, long pid) { (void)device_id; (void)pid; return 0; }   // --kill replaces as before
 
 static int acquire_device_lock(const char *device_id) {
     for (const char *p = device_id; *p; p++) {
@@ -4707,6 +4712,11 @@ static int acquire_device_lock(const char *device_id) {
     return 0;
 }
 #else
+// The app that spawned us (TODOFORAI_SUPERVISOR=app), recorded in the lock file after our pid.
+static long own_app_pid(void) {
+    const char *sup = getenv("TODOFORAI_SUPERVISOR");
+    return sup && !strcmp(sup, "app") ? (long)getppid() : 0;
+}
 static int device_lock_path(const char *device_id, char *buf, size_t cap) {
     char cfg[1024];
     if (login_config_path(cfg, sizeof cfg) < 0) return -1;  // no $HOME
@@ -4742,8 +4752,8 @@ static int acquire_device_lock(const char *device_id) {
     // The holder's pid, so a `--kill` can address it. Safe to trust: this
     // is only read while the flock is HELD, and a held flock means the writer
     // is still alive (the kernel drops it on any process death).
-    char pidbuf[32];
-    int n = snprintf(pidbuf, sizeof pidbuf, "%ld\n", (long)getpid());
+    char pidbuf[48];
+    int n = snprintf(pidbuf, sizeof pidbuf, "%ld %ld\n", (long)getpid(), own_app_pid());
     if (ftruncate(fd, 0) == 0) { ssize_t w = write(fd, pidbuf, (size_t)n); (void)w; }
     // Intentionally leak fd — kernel releases the lock on process exit.
     return 0;
@@ -4762,6 +4772,38 @@ static long device_lock_owner_pid(const char *device_id) {
 
 static void device_lock_kill_owner(long pid) {
     kill((pid_t)pid, SIGTERM);
+}
+
+static long parent_of(long pid) {
+#if defined(__linux__)
+    char path[64], buf[512];
+    snprintf(path, sizeof path, "/proc/%ld/stat", pid);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    long ppid = 0;
+    if (fgets(buf, sizeof buf, f)) { const char *e = strrchr(buf, ')'); if (!e || sscanf(e + 1, " %*c %ld", &ppid) != 1) ppid = 0; }
+    fclose(f);
+    return ppid;
+#elif defined(__APPLE__)
+    struct proc_bsdinfo bi;
+    return proc_pidinfo((int)pid, PROC_PIDTBSDINFO, 0, &bi, sizeof bi) == (int)sizeof bi ? (long)bi.pbi_ppid : 0;
+#else
+    (void)pid; return 0;
+#endif
+}
+// Two app windows (two profiles) both start their bridge with --kill and used to replace each
+// other's bridge, and the agents under it, every minute. The holder's app pid -> refuse, when we
+// are app-run too, the holder still has the app it recorded as parent (an orphan of a crashed app
+// gets a new parent) and that app is not ours (our own reload's leftover is replaced).
+static long device_lock_owner_app(const char *device_id, long pid) {
+    char lock_path[1280];
+    long holder = 0, app = 0;
+    if (!own_app_pid() || device_lock_path(device_id, lock_path, sizeof lock_path) < 0) return 0;
+    FILE *f = fopen(lock_path, "r");
+    if (!f) return 0;
+    if (fscanf(f, "%ld %ld", &holder, &app) != 2) app = 0;
+    fclose(f);
+    return holder == pid && app > 1 && app != (long)getppid() && parent_of(pid) == app ? app : 0;
 }
 
 // A bridge stopped by `--kill` (the desktop app, another terminal) used to
@@ -4823,6 +4865,12 @@ static void lock_sleep_100ms(void) {
 static int device_lock_kill_existing(const char *device_id) {
     long pid = device_lock_owner_pid(device_id);
     if (pid <= 1) return -1;  // no owner recorded — refuse to guess
+    long app = device_lock_owner_app(device_id, pid);
+    if (app) {
+        fprintf(stderr, "%s: another TODOforAI app window (pid %ld) already runs this computer's bridge (pid %ld); "
+                        "this window starts no second one.\n", BRIDGE_SERVED_BY_OTHER_APP, app, pid);
+        return -2;
+    }
     fprintf(stderr, "kill: stopping existing bridge (pid %ld) for device %.8s…\n",
             pid, device_id);
     device_lock_kill_owner(pid);
@@ -5061,8 +5109,10 @@ int bridge_main(int argc, char **argv) {
 #ifndef _WIN32
     if (!mayfly_todo_id) install_sigterm_note();
 #endif
+    int kill_result = 0;
     if (!mayfly_todo_id && acquire_device_lock(saved_creds.device_id) < 0
-        && (!kill_existing || device_lock_kill_existing(saved_creds.device_id) < 0)) {
+        && (!kill_existing || (kill_result = device_lock_kill_existing(saved_creds.device_id)) < 0)) {
+        if (kill_result == -2) return 3;   // said why above; the app shows it, nothing to kill
         // The pid file is best-effort: it's missing or unparsable when the
         // holder was killed mid-write, and on Windows another process can see
         // the mutex before the sidecar exists. `pid <= 1` therefore means "not
