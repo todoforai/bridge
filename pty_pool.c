@@ -57,13 +57,24 @@ static CONDITION_VARIABLE wake = CONDITION_VARIABLE_INIT;
 #else
 static pthread_t worker;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t wake = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t wake;
+static pthread_once_t wake_once = PTHREAD_ONCE_INIT;
+static clockid_t wait_clock = CLOCK_REALTIME;
+static void init_wake(void) {
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+#ifdef __linux__
+    if (!pthread_condattr_setclock(&attr, CLOCK_MONOTONIC)) wait_clock = CLOCK_MONOTONIC;
+#endif
+    pthread_cond_init(&wake, &attr);
+    pthread_condattr_destroy(&attr);
+}
 #define LOCK() pthread_mutex_lock(&mu)
 #define UNLOCK() pthread_mutex_unlock(&mu)
 #define SIGNAL() pthread_cond_signal(&wake)
 static void WAIT(int ms) {
     struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
+    clock_gettime(wait_clock, &ts);
     ts.tv_nsec += ms * 1000000L;
     ts.tv_sec += ts.tv_nsec / 1000000000L;
     ts.tv_nsec %= 1000000000L;
@@ -100,7 +111,13 @@ static void spare_drop(spare_t *sp) {
 
 static int spare_spawn(spare_t *sp, int64_t now) {
     memset(sp, 0, sizeof *sp);
-    if (bridge_pty_spawn(&sp->pty, g_shell, NULL, /*no_echo=*/1) != 0) return -1;
+    const char *shell = g_shell;
+#ifdef _WIN32
+    // cmd cannot execute the POSIX marker. Re-resolve on each probe so
+    // provisioning a shell later recovers without restarting the bridge.
+    if (bridge_pty_is_cmd(bridge_pty_resolve_shell(shell))) return -1;
+#endif
+    if (bridge_pty_spawn(&sp->pty, shell, NULL, /*no_echo=*/1) != 0) return -1;
     if (bridge_pty_write_all(&sp->pty, g_init, g_init_len) != 0) {
         bridge_pty_close(&sp->pty);
         return -1;
@@ -162,43 +179,65 @@ static DWORD WINAPI refill(void *unused) {
 static void *refill(void *unused) {
 #endif
     (void)unused;
+    // A single probe validates the shell on startup and after a failure.
+    // Healthy refills still start all missing shells in parallel.
+    int probe = 1, delay = 1;
     int64_t retry = 0;
     LOCK();
     while (!stopping) {
         int64_t now = pool_now_ms();
-        int pending = 0;
+        int pending = 0, failed = 0, vacant = -1;
+        int poll_ms = 1000;
         for (int i = 0; i < g_target && !stopping; i++) {
             spare_t *sp = &g_spares[i];
+            if (!sp->live) { vacant = i; continue; }
             int code;
-            if (sp->live && (!sp->pty.alive || bridge_pty_reap(&sp->pty, &code) ||
-                now - sp->spawned_ms > (sp->ready ? PTY_POOL_MAX_AGE_MS : 30000))) {
-                if (!sp->ready) retry = now + 1000;
+            int64_t age = now - sp->spawned_ms;
+            int starting = !sp->ready && sp->pty.alive;
+            if (!sp->pty.alive || bridge_pty_reap(&sp->pty, &code) ||
+                age >= (sp->ready ? PTY_POOL_MAX_AGE_MS - i * 1000 : 30000)) {
+                // A spare reaped by take() had already reached the prompt.
+                if (starting) failed = 1;
                 spare_t old = *sp;
                 memset(sp, 0, sizeof *sp);
+                vacant = i;
                 UNLOCK();
                 spare_drop(&old);
                 LOCK();
+                continue;
             }
-            if (sp->ready || stopping) continue;
-            // Unpublished slots belong exclusively to this worker. Spawn
-            // into a local so take() can keep scanning while forkpty runs.
-            if (!sp->live && now >= retry) {
-                spare_t fresh;
-                UNLOCK();
-                int rc = spare_spawn(&fresh, now);
-                LOCK();
-                if (!rc) *sp = fresh;
-                else retry = pool_now_ms() + 1000;
+            if (sp->ready) continue;
+            spare_poll_ready(sp);
+            if (sp->ready) {
+                probe = 0;
+                delay = 1;
+                retry = 0;
+            } else {
+                pending++;
+                int interval = age < 50 ? 1 : age < 1000 ? 10 : 100;
+                if (interval < poll_ms) poll_ms = interval;
             }
-            if (sp->live) spare_poll_ready(sp);
-            if (!sp->ready) pending = 1;
         }
         if (stopping) break;
-        // Recheck holes: take() may have signalled while we were spawning.
-        int hole = 0;
-        for (int i = 0; i < g_target; i++) if (!g_spares[i].live) hole = 1;
-        if (hole && pool_now_ms() >= retry) continue;
-        WAIT(pending && !hole ? 1 : 1000);
+        if (!failed && vacant >= 0 && now >= retry && (!probe || !pending)) {
+            spare_t fresh;
+            UNLOCK();
+            int rc = spare_spawn(&fresh, now);
+            LOCK();
+            if (!rc) {
+                g_spares[vacant] = fresh;
+                continue;
+            }
+            failed = 1;
+        }
+        if (failed && now >= retry) {
+            probe = 1;
+            retry = pool_now_ms() + delay * 1000;
+            fprintf(stderr, "pty pool: shell not ready; retry in %d s (cold RUNs still enabled)\n", delay);
+            delay = delay >= 30 ? 60 : delay >= 16 ? 30 : delay * 2;
+        }
+        if (retry > now && retry - now < poll_ms) poll_ms = (int)(retry - now);
+        if (!stopping) WAIT(poll_ms);
     }
     UNLOCK();
     return 0;
@@ -221,6 +260,7 @@ void pty_pool_init(const char *shell, const char *init, size_t init_len) {
     worker = CreateThread(NULL, 0, refill, NULL, 0, NULL);
     if (worker) return;
 #else
+    pthread_once(&wake_once, init_wake);
     if (!pthread_create(&worker, NULL, refill, NULL)) return;
 #endif
     fprintf(stderr, "pty pool: worker unavailable, using cold shells\n");

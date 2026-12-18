@@ -1406,7 +1406,13 @@ static int write_new_file(const char *path, const char *data, size_t len) {
         if (w <= 0) break;
         off += (size_t)w;
     }
-    if (close(fd) != 0 || off != len) { (void)unlink(path); return -1; }
+    int err = off == len ? 0 : errno;
+    if (close(fd) != 0 || off != len) {
+        if (!err) err = errno;
+        (void)unlink(path);
+        errno = err;
+        return -1;
+    }
     return 0;
 #endif
 }
@@ -1439,6 +1445,27 @@ static void unstage_wrapper_file(session_t *s) {
     s->wrapper_path[0] = '\0';
 }
 
+#ifndef _WIN32
+// Emergency delivery when staging runs out of space. Never paste raw input:
+// tty controls can interrupt the shell, and a bad quote must not swallow the
+// wrapper's completion marker. Keep each physical line below MAX_CANON.
+static int staging_full(int err) { return err == ENOSPC || err == EDQUOT; }
+#define RECOVERY_CMD_MAX 4096
+static char *recovery_line(const char *src, size_t len) {
+    if (len > 32768) return NULL;
+    char *line = malloc(len * 6 + 64);
+    if (!line) return NULL;
+    char *p = line;
+    p += sprintf(p, "eval \"$(command printf '%%b' '");
+    for (size_t i = 0; i < len; i++) {
+        if (i && i % 128 == 0) p += sprintf(p, "'\\\n'");
+        p += sprintf(p, "\\0%03o", (unsigned char)src[i]);
+    }
+    strcpy(p, "')\"\n");
+    return line;
+}
+#endif
+
 // Step 1: write the command to `<base>.cmd` (new random base) and put the
 // wrapper body that runs it, `. '<base>.cmd'`, into `body`. Returns its
 // length, or -1 with nothing staged.
@@ -1463,14 +1490,13 @@ static int stage_run_cmd(session_t *s, const char *cmd, size_t cmd_len,
 }
 
 // Step 2: write the wrapper to `<base>.sh` and put the line that sources it,
-// `. '<base>.sh'\n`, into `line`. Returns its length, or -1 (files removed).
+// `. '<base>.sh'\n`, into `line`. Returns its length, or -1 (caller owns cleanup).
 static int stage_run_wrapper(session_t *s, const char *wrapped, size_t wn,
                              char *line, size_t line_cap) {
     char f[RUN_PATH_CAP + 8];
     snprintf(f, sizeof f, "%s.sh", s->wrapper_path);
     int n = snprintf(line, line_cap, ". '%s'\n", f);
     if (n <= 0 || (size_t)n >= line_cap || write_new_file(f, wrapped, wn) != 0) {
-        unstage_wrapper_file(s);
         return -1;
     }
     return n;
@@ -2905,13 +2931,7 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
             // agent can still act — e.g. install Git Bash itself.
             s->cmd_mode = 0;
 #ifdef _WIN32
-            {
-                const char *rsh = bridge_pty_resolve_shell(DEFAULT_SHELL);
-                const char *rb = rsh + strlen(rsh);
-                while (rb > rsh && rb[-1] != '\\' && rb[-1] != '/') rb--;
-                if (_stricmp(rb, "cmd.exe") == 0 || _stricmp(rb, "cmd") == 0)
-                    s->cmd_mode = 1;
-            }
+            s->cmd_mode = bridge_pty_is_cmd(bridge_pty_resolve_shell(DEFAULT_SHELL));
 #endif
             // Pre-warmed shell (pty_pool.h): already spawned + init'd at its
             // prompt; the wrapper below gets a `cd` prefix instead. cmd.exe
@@ -3266,11 +3286,27 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
             body = cmd; body_len = cmd_len;   // also cmd.exe: its own wrapper
 #else
             int err = errno;
-            free(cmd); RUN_FAIL_CLEANUP();
-            char m[160];
-            snprintf(m, sizeof m, "could not stage the command in /tmp/todoforai-%lu (%s)",
-                     (unsigned long)getuid(), strerror(err));
-            return send_error(e, NULL, 0, bid, bid_len, "STAGE_FAILED", m);
+            if (!staging_full(err) || cmd_len > RECOVERY_CMD_MAX || memchr(cmd, 0, cmd_len)) {
+                free(cmd); RUN_FAIL_CLEANUP();
+                char m[200];
+                snprintf(m, sizeof m, "could not stage the command in /tmp/todoforai-%lu (%s)%s",
+                         (unsigned long)getuid(), strerror(err),
+                         staging_full(err) ? "; use a recovery command of at most 4096 bytes" : "");
+                return send_error(e, NULL, 0, bid, bid_len, "STAGE_FAILED", m);
+            }
+            // Evaluate inside RUN_BODY_FMT's subshell, not in the outer shell.
+            char *quoted = malloc(4 * cmd_len + 16);
+            if (!quoted) { free(cmd); RUN_FAIL_CLEANUP(); return send_error(e, NULL, 0, bid, bid_len, "OOM", "out of memory"); }
+            char *q = quoted;
+            memcpy(q, "eval ' ", 7); q += 7;
+            for (size_t i = 0; i < cmd_len; i++) {
+                if (cmd[i] == '\'') { memcpy(q, "'\\''", 4); q += 4; }
+                else *q++ = cmd[i];
+            }
+            *q++ = '\''; *q = 0;
+            free(cmd);
+            body = cmd = quoted;
+            body_len = (size_t)(q - quoted);
 #endif
         }
 #define RUN_BODY_FMT "( %.*s\n)"
@@ -3354,19 +3390,32 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
         const char *deliver = wrapped;
         size_t deliver_len = (size_t)wn;
         char srcline[RUN_PATH_CAP + 16];
-        if (s->wrapper_path[0]) {
-            int sn = stage_run_wrapper(s, wrapped, (size_t)wn, srcline, sizeof srcline);
-            if (sn < 0) {
-                int err = errno;
-                free(wrapped);
-                char m[160];
-                snprintf(m, sizeof m, "bridge: could not stage the RUN wrapper (%s)\n", strerror(err));
-                send_output_bytes(e, s, (const uint8_t *)m, strlen(m));
-                send_step_done(e, s, /*has_code=*/1, 126, /*timedOut=*/0);
-                run_finish(s);
-                return 0;
-            }
+        int sn = s->wrapper_path[0] ? stage_run_wrapper(s, wrapped, (size_t)wn, srcline, sizeof srcline) : 0;
+        if (sn > 0) {
             deliver = srcline; deliver_len = (size_t)sn;
+        }
+#ifndef _WIN32
+        else if (sn == 0 || staging_full(errno)) {
+            // If only the .sh write failed, the .cmd is still valid. Keep it
+            // until run_finish. No bytes have gone to the PTY yet, no replay.
+            char *line = recovery_line(wrapped, (size_t)wn);
+            if (line) {
+                free(wrapped);
+                deliver = wrapped = line;
+                deliver_len = strlen(line);
+                sn = 0;
+            } else { sn = -1; errno = ENOSPC; }
+        }
+#endif
+        if (sn < 0) {
+            int err = errno;
+            free(wrapped);
+            char m[160];
+            snprintf(m, sizeof m, "bridge: could not stage the RUN wrapper (%s)\n", strerror(err));
+            send_output_bytes(e, s, (const uint8_t *)m, strlen(m));
+            send_step_done(e, s, /*has_code=*/1, 126, /*timedOut=*/0);
+            run_finish(s);
+            return 0;
         }
         // A previous command may have left the tty raw (`stty -icanon`). Fix
         // it before the shell reads the line, so a stdin reader enters read()
@@ -5170,7 +5219,7 @@ int bridge_main(int argc, char **argv) {
     g_max_sessions = resolve_max_sessions();
     // Each session needs a master fd + a few transient pipes in the child
     // spawn path. Add headroom for the bridge's own fds (ws, stdio, etc.).
-    bump_fd_limit(g_max_sessions + 64);
+    bump_fd_limit(g_max_sessions + PTY_POOL_MAX + 64);
 
     edge_t *e = calloc(1, sizeof(*e));
     if (!e) return 1;

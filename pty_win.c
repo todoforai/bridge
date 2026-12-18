@@ -432,7 +432,7 @@ static int win_spawn_detached(char *cmdline, const char *cwd, HANDLE h[3], HANDL
 }
 
 // Is `sh` cmd.exe (no POSIX shell provisioned yet)?
-static int win_shell_is_cmd(const char *sh) {
+int bridge_pty_is_cmd(const char *sh) {
     const char *b = sh + strlen(sh);
     while (b > sh && b[-1] != '\\' && b[-1] != '/') b--;
     return _stricmp(b, "cmd.exe") == 0 || _stricmp(b, "cmd") == 0;
@@ -443,7 +443,7 @@ int bridge_pty_spawn_detached(const char *shell, const char *cmd, const char *cw
     const char *sh = bridge_pty_resolve_shell(shell);
     // `sh -c` is POSIX-shell dialect: no bash/busybox yet ⇒ refuse, do not
     // feed it to cmd.exe (the one-shot path has a cmd dialect; this hasn't).
-    if (win_shell_is_cmd(sh)) { errno = ENOENT; return -1; }
+    if (bridge_pty_is_cmd(sh)) { errno = ENOENT; return -1; }
     char *cmdline = malloc(65536);
     if (!cmdline) { errno = ENOMEM; return -1; }
     int n = snprintf(cmdline, 65536, "\"%s\" -c ", sh);
@@ -489,7 +489,7 @@ int bridge_pty_detach_main(int argc, char **argv) {
     }
     bridge_prepend_tools_path_win();
     const char *sh = bridge_pty_resolve_shell(NULL);
-    if (win_shell_is_cmd(sh)) { CloseHandle(parent); fprintf(stderr, "__detach: no POSIX shell\n"); return 127; }
+    if (bridge_pty_is_cmd(sh)) { CloseHandle(parent); fprintf(stderr, "__detach: no POSIX shell\n"); return 127; }
     size_t cap = 65536;
     char *cmdline = malloc(cap);
     if (!cmdline) { CloseHandle(parent); return 1; }
