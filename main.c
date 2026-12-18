@@ -4545,7 +4545,6 @@ static int run(edge_t *e, const char *device_id, const char *device_secret,
         }
         service_sessions_linked(e);
         service_keep_awake(e);
-        pty_pool_service(monotonic_ms());
         // Forward anything the off-loop workers produced (tool scan results,
         // preview chunks). Never blocks; sending stays on this thread.
         bridge_jobs_poll(&e->jobs, monotonic_ms(), jobs_frame_cb, jobs_done_cb, e);
@@ -5168,14 +5167,6 @@ int bridge_main(int argc, char **argv) {
     else if (g_policy.active)
         fprintf(stderr, "policy: %d workspace(s) from %s (jail %s)\n",
                 g_policy.n, g_policy.path, g_policy.jail ? "on" : "off");
-    {
-        // Pre-warmed one-shot shells (pty_pool.h). Same init line a cold
-        // one-shot gets, so an adopted shell is indistinguishable at its prompt.
-        char init_line[BRIDGE_PTY_INIT_CAP];
-        size_t in_n = build_init_line(init_line, sizeof init_line);
-        pty_pool_init(DEFAULT_SHELL, init_line, in_n);
-    }
-
     g_max_sessions = resolve_max_sessions();
     // Each session needs a master fd + a few transient pipes in the child
     // spawn path. Add headroom for the bridge's own fds (ws, stdio, etc.).
@@ -5246,6 +5237,14 @@ int bridge_main(int argc, char **argv) {
         e->cloud_ssh = !mayfly_todo_id && have_pubkey && !g_policy.active &&
                        !(cs && strcmp(cs, "0") == 0) && cloud_ssh_supported();
         g_identity_cloud_ssh = e->cloud_ssh;
+    }
+
+    if (!g_policy.broken) {
+        // Pre-warmed one-shot shells (pty_pool.h). Same init line a cold
+        // one-shot gets, so an adopted shell is indistinguishable at its prompt.
+        char init_line[BRIDGE_PTY_INIT_CAP];
+        size_t in_n = build_init_line(init_line, sizeof init_line);
+        pty_pool_init(DEFAULT_SHELL, init_line, in_n);
     }
 
     // Reconnect loop. PTY sessions survive across reconnects; in-flight RPCs

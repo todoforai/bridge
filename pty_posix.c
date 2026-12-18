@@ -15,6 +15,8 @@
 #include <time.h>
 #include <unistd.h>
 #include <poll.h>
+#include <pthread.h>
+#include <sys/syscall.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 
@@ -39,11 +41,9 @@
 // next bridge start picks up.
 static const char *g_tools_path;
 static const char *g_askpass;
-static int g_env_ready;
+static pthread_once_t env_once = PTHREAD_ONCE_INIT;
 
 static void spawn_env_init(void) {
-    if (g_env_ready) return;
-    g_env_ready = 1;
     g_tools_path = bridge_build_tools_path();   // NULL ok: keep inherited PATH
     // Command shims (agent-browser guard) go first so they shadow the real
     // binaries for agent shells; the tool scan keeps the plain PATH.
@@ -74,7 +74,7 @@ const char *bridge_pty_resolve_shell(const char *shell) {
 
 int bridge_pty_spawn(bridge_pty_t *p, const char *shell, const char *cwd, int no_echo) {
     shell = bridge_pty_resolve_shell(shell);
-    spawn_env_init();
+    pthread_once(&env_once, spawn_env_init);
     // Pre-build termios so the slave starts in the desired mode. Setting echo
     // from the child after fork races against the parent's first write.
     //
@@ -123,11 +123,20 @@ int bridge_pty_spawn(bridge_pty_t *p, const char *shell, const char *cwd, int no
     // event loop can drain other sessions / WS frames without parking on
     // a quiet PTY. Set in parent only — child execs the shell.
     if (pid > 0) {
+        (void)fcntl(master_fd, F_SETFD, FD_CLOEXEC);
         int fl = fcntl(master_fd, F_GETFL, 0);
         if (fl >= 0) (void)fcntl(master_fd, F_SETFL, fl | O_NONBLOCK);
     }
 
     if (pid == 0) {
+        // Long-lived spares must not keep sockets or other PTY masters open.
+#if defined(__linux__) && defined(SYS_close_range)
+        if (syscall(SYS_close_range, 3, ~0U, 0) != 0)
+#endif
+        {
+            int limit = getdtablesize();
+            for (int fd = 3; fd < limit; fd++) close(fd);
+        }
         // SIG_IGN dispositions survive exec. A bridge launched by nohup / a
         // service manager / `&` under a non-interactive shell ignores SIGINT
         // (and HUP/QUIT), so every PTY child inherited "ignore ^C" and the
@@ -205,7 +214,7 @@ int bridge_pty_spawn(bridge_pty_t *p, const char *shell, const char *cwd, int no
 
 int bridge_pty_spawn_detached(const char *shell, const char *cmd, const char *cwd) {
     shell = bridge_pty_resolve_shell(shell);
-    spawn_env_init();
+    pthread_once(&env_once, spawn_env_init);
     // fork → setsid → fork: the grandchild is reparented to init (never ours
     // to reap, survives a daemon restart) and, being no session leader, can
     // never reacquire a controlling tty. A close-on-exec pipe carries the
@@ -402,10 +411,12 @@ int bridge_pty_reap(bridge_pty_t *p, int *code) {
 // reused while queued.
 #define PTY_ORPHAN_GRACE_MS 1000
 typedef struct { pid_t pid; long kill_at; } pty_orphan_t;
+static pthread_mutex_t orphan_mu = PTHREAD_MUTEX_INITIALIZER;
 static pty_orphan_t *g_orphans;
 static size_t g_orphans_len, g_orphans_cap;
 
 size_t bridge_pty_reap_orphans(int kill_now) {
+    pthread_mutex_lock(&orphan_mu);
     long now = g_orphans_len ? mono_ms() : 0;
     size_t kept = 0;
     for (size_t i = 0; i < g_orphans_len; i++) {
@@ -420,6 +431,7 @@ size_t bridge_pty_reap_orphans(int kill_now) {
         g_orphans[kept++] = o;
     }
     g_orphans_len = kept;
+    pthread_mutex_unlock(&orphan_mu);
     return kept;
 }
 
@@ -438,14 +450,16 @@ int bridge_pty_close(bridge_pty_t *p) {
     pid_t r;
     while ((r = waitpid(p->child_pid, &status, WNOHANG)) < 0 && errno == EINTR) {}
     if (r != 0) return r > 0 ? decode_status(status) : 0;
+    pthread_mutex_lock(&orphan_mu);
     if (g_orphans_len == g_orphans_cap) {
         size_t cap = g_orphans_cap ? g_orphans_cap * 2 : 16;
         pty_orphan_t *n = realloc(g_orphans, cap * sizeof *n);
-        if (!n) { kill(p->child_pid, SIGKILL); return -SIGHUP; }  // OOM: zombie, never block
+        if (!n) { pthread_mutex_unlock(&orphan_mu); kill(p->child_pid, SIGKILL); return -SIGHUP; }  // OOM: zombie, never block
         g_orphans = n;
         g_orphans_cap = cap;
     }
     g_orphans[g_orphans_len++] = (pty_orphan_t){ p->child_pid, mono_ms() + PTY_ORPHAN_GRACE_MS };
+    pthread_mutex_unlock(&orphan_mu);
     return -SIGHUP;
 }
 
