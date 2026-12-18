@@ -146,8 +146,10 @@ int cmd_acp(int argc, char **argv) {
         if (left_ms < 0) continue;
         if (left_ms == 3000) kill(pid, SIGTERM);
         if (left_ms == 0) { kill(pid, SIGKILL); left_ms = -1; continue; }
-        usleep(50 * 1000);
-        left_ms -= 50;
+        // Most ACP agents exit within milliseconds of EOF. Keep the 3s/6s boundaries.
+        int delay_ms = left_ms > 5990 ? 2 : left_ms == 5990 ? 40 : 50;
+        usleep(delay_ms * 1000);
+        left_ms -= delay_ms;
     }
     return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0);
 #endif

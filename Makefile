@@ -518,3 +518,6 @@ test-pool: | build
 	    test/test_pool.c noise_ws.c identity.c identity_server.c cdp_local.c adb_relay.c shell_relay.c shell_cli.c $(WEBFETCH_SRCS) file_server.c subcmd.c tools.c json.c ws.c preview.c preview_ws.c jobs.c update.c cloud_ssh.c keep_awake.c \
 	    $(DAEMON_TEST_DEPS) $(CORE)/noise/noise.c $(CORE)/noise/vendor/monocypher.c -lutil -lpthread
 	./build/test-pool
+
+build/acp-relay: test/acp_relay.c shell_relay.c json.c ws.c $(CORE)/noise/noise.c $(CORE)/noise/vendor/monocypher.c | build
+	$(CC) -O2 -Wall -Wextra -iquote . -I$(CORE)/noise -o $@ $^
