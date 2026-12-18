@@ -233,7 +233,7 @@ static void *refill(void *unused) {
         if (failed && now >= retry) {
             probe = 1;
             retry = pool_now_ms() + delay * 1000;
-            fprintf(stderr, "pty pool: shell not ready; retry in %d s (cold RUNs still enabled)\n", delay);
+            if (delay < 60) fprintf(stderr, "pty pool: shell not ready; retry in %d s (cold RUNs still enabled)\n", delay);
             delay = delay >= 30 ? 60 : delay >= 16 ? 30 : delay * 2;
         }
         if (retry > now && retry - now < poll_ms) poll_ms = (int)(retry - now);

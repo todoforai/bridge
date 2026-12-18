@@ -1403,6 +1403,7 @@ static int write_new_file(const char *path, const char *data, size_t len) {
     while (off < len) {
         ssize_t w = write(fd, data + off, len - off);
         if (w < 0 && errno == EINTR) continue;
+        if (w == 0) errno = EIO;
         if (w <= 0) break;
         off += (size_t)w;
     }
@@ -1458,7 +1459,7 @@ static char *recovery_line(const char *src, size_t len) {
     char *p = line;
     p += sprintf(p, "eval \"$(command printf '%%b' '");
     for (size_t i = 0; i < len; i++) {
-        if (i && i % 128 == 0) p += sprintf(p, "'\\\n'");
+        if (i && i % 44 == 0) p += sprintf(p, "'\\\n'");
         p += sprintf(p, "\\0%03o", (unsigned char)src[i]);
     }
     strcpy(p, "')\"\n");
@@ -1496,9 +1497,8 @@ static int stage_run_wrapper(session_t *s, const char *wrapped, size_t wn,
     char f[RUN_PATH_CAP + 8];
     snprintf(f, sizeof f, "%s.sh", s->wrapper_path);
     int n = snprintf(line, line_cap, ". '%s'\n", f);
-    if (n <= 0 || (size_t)n >= line_cap || write_new_file(f, wrapped, wn) != 0) {
-        return -1;
-    }
+    if (n <= 0 || (size_t)n >= line_cap) { errno = ENAMETOOLONG; return -1; }
+    if (write_new_file(f, wrapped, wn) != 0) return -1;
     return n;
 }
 
@@ -3294,7 +3294,8 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
                          staging_full(err) ? "; use a recovery command of at most 4096 bytes" : "");
                 return send_error(e, NULL, 0, bid, bid_len, "STAGE_FAILED", m);
             }
-            // Evaluate inside RUN_BODY_FMT's subshell, not in the outer shell.
+            // Evaluate in the step subshell. Unlike a sourced script, eval
+            // need not support top-level return; use exit for recovery.
             char *quoted = malloc(4 * cmd_len + 16);
             if (!quoted) { free(cmd); RUN_FAIL_CLEANUP(); return send_error(e, NULL, 0, bid, bid_len, "OOM", "out of memory"); }
             char *q = quoted;
