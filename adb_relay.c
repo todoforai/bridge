@@ -21,6 +21,7 @@ typedef int ar_ssize;
 #  define ar_send(fd, b, n) send(fd, (const char *)(b), (int)(n), 0)
 #else
 #  include <arpa/inet.h>
+#  include <strings.h>
 #  include <errno.h>
 #  include <fcntl.h>
 #  include <netinet/in.h>
@@ -72,10 +73,27 @@ void adb_relay_drop_streams(adb_relay_t *r) {
     for (int i = 0; i < ADB_MAX_STREAMS; i++) stream_free(&r->streams[i]);
 }
 
+static void notify_watcher(uint16_t port, char event) {
+#ifndef _WIN32
+    char home[1024];
+    if (!adb_key_home(home, sizeof home)) return;
+    int fd = adb_wake_pipe(home, port, 0);
+    if (fd < 0) return;
+    ssize_t sent = write(fd, &event, 1);
+    (void)sent; // best effort: the existing retry timer is the fallback
+    close(fd);
+#else
+    (void)port; (void)event;
+#endif
+}
+
 void adb_relay_close_all(adb_relay_t *r) {
     adb_relay_drop_streams(r);
     for (int i = 0; i < ADB_MAX_LISTENERS; i++) {
-        if (r->listeners[i].fd != WS_INVALID_FD) ar_close(r->listeners[i].fd);
+        if (r->listeners[i].fd != WS_INVALID_FD) {
+            notify_watcher(r->listeners[i].port, 'q');
+            ar_close(r->listeners[i].fd);
+        }
         r->listeners[i].fd = WS_INVALID_FD;
     }
 }
@@ -84,6 +102,16 @@ uint16_t adb_relay_listener(adb_relay_t *r, const char *phone, const char *port_
                             char *err, size_t err_cap) {
     if (!phone || !*phone || strlen(phone) >= ADB_PHONE_CAP) { snprintf(err, err_cap, "phone name missing or too long"); return 0; }
     if (!port_spec || !*port_spec || strlen(port_spec) >= ADB_PORT_SPEC_CAP) { snprintf(err, err_cap, "bad port spec"); return 0; }
+    // Monitor reports never allocate a new listener (especially after disconnect).
+    if (!strcmp(port_spec, "connected") || !strcmp(port_spec, "reconnecting") || !strcmp(port_spec, "disconnected")) {
+        uint16_t port = adb_relay_lookup(r, phone, "connect");
+        if (!port) { snprintf(err, err_cap, "relay closed"); return 0; }
+        char msg[640];
+        size_t used = (size_t)snprintf(msg, sizeof msg, "{\"type\":\"adb:state\",\"payload\":{\"state\":\"%s\",\"phone\":", port_spec);
+        if (!json_emit_str(msg, sizeof msg, &used, phone, -1) && !json_emit_raw(msg, sizeof msg, &used, "}}", 2))
+            r->send(r->send_ctx, msg, used);
+        return port;
+    }
     adb_listener_t *slot = NULL;
     for (int i = 0; i < ADB_MAX_LISTENERS; i++) {
         adb_listener_t *l = &r->listeners[i];
@@ -134,6 +162,10 @@ uint16_t adb_relay_forget(adb_relay_t *r, const char *phone, const char *port_sp
     adb_listener_t *l = find_listener(r, phone, port_spec);
     if (!l) return 0;
     uint16_t port = l->port;
+    if (!strcmp(port_spec, "connect")) {
+        notify_watcher(port, 'q');
+        char err[64]; adb_relay_listener(r, phone, "disconnected", err, sizeof err);
+    }
     for (int i = 0; i < ADB_MAX_STREAMS; i++)
         if (r->streams[i].fd != WS_INVALID_FD && r->streams[i].owner == l) {
             (void)send_close(r, r->streams[i].id, NULL);
@@ -312,6 +344,28 @@ void adb_relay_on_close(adb_relay_t *r, const char *payload, size_t len) {
 }
 
 #ifndef _WIN32
+int adb_wake_pipe(const char *home, uint16_t port, int create) {
+    char path[1100];
+    snprintf(path, sizeof path, "%s/%u.wake", home, port);
+    if (create && mkfifo(path, 0600) && errno != EEXIST) return -1;
+    int fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    struct stat st;
+    if (fd >= 0 && (fstat(fd, &st) || !S_ISFIFO(st.st_mode))) { close(fd); return -1; }
+    return fd;
+}
+
+void adb_relay_wake(adb_relay_t *r, const char *payload, size_t len) {
+    char id[ADB_PHONE_CAP], name[ADB_PHONE_CAP]; size_t n;
+    if (!json_get_str_decoded(payload, len, "id", id, sizeof id, &n)) return;
+    if (!json_get_str_decoded(payload, len, "name", name, sizeof name, &n)) name[0] = 0;
+    for (int i = 0; i < ADB_MAX_LISTENERS; i++) {
+        adb_listener_t *l = &r->listeners[i];
+        if (l->fd == WS_INVALID_FD || strcmp(l->port_spec, "connect")) continue;
+        if (strcmp(l->phone, id) && strcasecmp(l->phone, name)) continue;
+        notify_watcher(l->port, 'w');
+    }
+}
+
 int adb_key_home(char *buf, size_t cap) {
     const char *home = getenv("HOME");
     return home && *home && snprintf(buf, cap, "%s/.todoforai/adb", home) < (int)cap;

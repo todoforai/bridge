@@ -4000,10 +4000,13 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
         return 0;
     } else if (IS("cloud_ssh_offer") || IS("cloud_ssh_config")) {
         return handle_cloud_ssh(e, IS("cloud_ssh_offer"), msg, msg_len);
-    } else if (IS("adb:key")) {
+    } else if (IS("adb:key") || IS("adb:wake")) {
 #ifndef _WIN32
         const char *payload = NULL; size_t payload_len = 0;
-        if (json_get_obj(msg, msg_len, "payload", &payload, &payload_len)) adb_key_store(payload, payload_len);
+        if (json_get_obj(msg, msg_len, "payload", &payload, &payload_len)) {
+            if (IS("adb:wake")) adb_relay_wake(&e->adb, payload, payload_len);
+            else adb_key_store(payload, payload_len);
+        }
 #endif   // Windows: not yet (its adb keeps the machine's own key)
         return 0;
     } else if (IS("adb:data") || IS("adb:close")) {

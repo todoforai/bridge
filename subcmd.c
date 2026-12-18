@@ -500,6 +500,146 @@ static int self_exe_stat(struct stat *st) {
 }
 #endif
 
+#ifndef _WIN32
+#include <sys/file.h>
+#include <glob.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
+#include <signal.h>
+#include <errno.h>
+#include <sys/wait.h>
+#include <time.h>
+
+// Only the bridge's private adb server. Never manage a user's own transports.
+static int private_adb(char *home, size_t cap) {
+    char key[1100];
+    return !getenv("ANDROID_ADB_SERVER_PORT") && !getenv("ADB_SERVER_SOCKET") &&
+        adb_key_home(home, cap) && snprintf(key, sizeof key, "%s/.android/adbkey", home) < (int)sizeof key && access(key, R_OK) == 0;
+}
+
+static int adb_lock(const char *home, const char *name, int mode) {
+    char path[1152];
+    snprintf(path, sizeof path, "%s/%s.lock", home, name);
+    int fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    // A quick reconnect can reuse a watcher before it notices cancellation.
+    // Re-arm it under connect.lock even if it still owns the serial lock.
+    if (fd >= 0 && (mode & LOCK_NB) && ftruncate(fd, 1)) { close(fd); return -1; }
+    if (fd >= 0 && flock(fd, mode) != 0) { close(fd); return -1; }
+    return fd;
+}
+
+// adb smart socket: host:track-devices pushes a snapshot on every state change.
+// A fresh host:devices inside the lock, not a queued event, decides whether to reset.
+static int adb_read(int fd, char *buf, size_t len) {
+    while (len) {
+        struct pollfd p = {fd, POLLIN, 0};
+        if (poll(&p, 1, 10000) <= 0) return 0;
+        ssize_t n = read(fd, buf, len);
+        if (n <= 0) return 0;
+        len -= n; buf += n;
+    }
+    return 1;
+}
+static int adb_request(const char *command, const char *serial) {
+    char msg[128], err[80], ok[4];
+    int len = snprintf(msg + 4, sizeof msg - 4, "host:%s%s%s", command, serial ? ":" : "", serial ? serial : "");
+    if (len <= 0 || len >= (int)sizeof msg - 4) return -1;
+    char hdr[5]; snprintf(hdr, sizeof hdr, "%04x", (unsigned)len); memcpy(msg, hdr, 4);
+    int fd = ws_tcp_connect("127.0.0.1", atoi(ADB_KEY_SERVER_PORT), 1000, err, sizeof err);
+    if (fd < 0) return -1;
+    if (write(fd, msg, len + 4) == len + 4 && adb_read(fd, ok, 4) && !memcmp(ok, "OKAY", 4)) return fd;
+    close(fd); return -1;
+}
+static int adb_frame(int fd, char *buf) {
+    char hdr[5] = {0};
+    if (!adb_read(fd, hdr, 4) || strspn(hdr, "0123456789abcdefABCDEF") != 4) return 0;
+    unsigned n = (unsigned)strtoul(hdr, NULL, 16);
+    buf[n] = 0;
+    return adb_read(fd, buf, n);
+}
+enum link_state { LINK_ERROR, MISSING, OFFLINE, HANDSHAKE, CONNECTED, OTHER };
+static enum link_state adb_state(const char *serial) {
+    char buf[65536];
+    int fd = adb_request("devices", NULL);
+    if (fd < 0) return LINK_ERROR;
+    int ok = adb_frame(fd, buf); close(fd);
+    if (!ok) return LINK_ERROR;
+    size_t n = strlen(serial);
+    for (char *line = strtok(buf, "\n"); line; line = strtok(NULL, "\n")) {
+        if (strncmp(line, serial, n) || line[n] != '\t') continue;
+        const char *state = line + n + 1;
+        if (!strcmp(state, "connecting") || !strcmp(state, "authorizing")) return HANDSHAKE;
+        return !strcmp(state, "device") ? CONNECTED : !strcmp(state, "offline") ? OFFLINE : OTHER;
+    }
+    return MISSING;
+}
+static void adb_control(const char *verb, const char *serial) {
+    int fd = adb_request(verb, serial);
+    if (fd >= 0) { char buf[65536]; (void)adb_frame(fd, buf); close(fd); }
+}
+
+static void watch_adb(const char *home, uint16_t srv, const char *phone, uint16_t port, const char *serial) {
+    char err[128], buf[65536];
+    int track = adb_request("track-devices", NULL);
+    if (track < 0) return;
+    static const int delays[] = {5, 15, 60};
+    int wake = adb_wake_pipe(home, port, 1);
+    int attempt = 0, was_up = 0;
+    time_t due = 0;
+    for (;;) {
+        struct pollfd p[] = {{track, POLLIN, 0}, {wake, POLLIN, 0}};
+        int timeout = due ? (int)difftime(due, time(NULL)) * 1000 : -1;
+        int event = poll(p, 2, due && timeout < 0 ? 0 : timeout);
+        if (event < 0 || (p[0].revents && !adb_frame(track, buf))) {
+            ask_daemon(srv, phone, "disconnected", err, sizeof err, NULL, 0, 0);
+            return;
+        }
+        int lock = adb_lock(home, "connect", LOCK_EX);
+        if (lock < 0) return;
+        struct stat st;
+        if (fstat(3, &st) || st.st_size == 0) {
+            ask_daemon(srv, phone, "disconnected", err, sizeof err, NULL, 0, 0);
+            return;
+        }
+        // Coalesce route and relay notifications under the same gate as foreground connects.
+        ssize_t hints = wake >= 0 ? read(wake, buf, sizeof buf) : 0;
+        if (hints > 0 && memchr(buf, 'q', (size_t)hints)) return;
+        int changed = hints > 0;
+        enum link_state state = adb_state(serial);
+        if (changed && state != CONNECTED && state != HANDSHAKE) {
+            attempt = 0; due = time(NULL);
+        }
+        if (state == CONNECTED) {
+            attempt = 0; due = 0;
+            if (!was_up && ask_daemon(srv, phone, "connected", err, sizeof err, NULL, 0, 0) != port) return;
+            was_up = 1;
+        } else if (attempt > 3 && !due) {
+            close(lock); continue;
+        } else if (state == OTHER || state == LINK_ERROR || (!was_up && !due)) {
+            ask_daemon(srv, phone, "disconnected", err, sizeof err, NULL, 0, 0);
+            return;
+        } else if (!due || time(NULL) >= due) {
+            was_up = 0;
+            if (attempt > 3) {
+                ask_daemon(srv, phone, "disconnected", err, sizeof err, NULL, 0, 0);
+                if (wake < 0) return;
+                // No polling after the retry budget. A new route can still wake us.
+                due = 0; close(lock); continue;
+            }
+            // Lookup only: explicit disconnect removes the listener and cancels recovery.
+            uint16_t live = ask_daemon(srv, phone, "reconnecting", err, sizeof err, NULL, 0, 0);
+            if ((live && live != port) || (!live && !strcmp(err, "relay closed"))) return;
+            if (live && adb_state(serial) == OFFLINE) adb_control("disconnect", serial);
+            if (live && adb_state(serial) == MISSING) adb_control("connect", serial);
+            due = time(NULL) + (attempt < 3 ? delays[attempt] : 1);
+            attempt++;
+        }
+        close(lock);
+    }
+}
+#endif
+
 // Hand off to the real adb. POSIX: exec (inherits stdio, exit code is adb's).
 // Windows has no exec: spawn with quoted args, wait, forward the exit code.
 static int run_adb(char **av) {
@@ -537,10 +677,36 @@ static int run_adb(char **av) {
     // adb_relay.h). The machine's key, if any, is offered too (old pairings).
     // No USB there: the machine's own server keeps its USB devices. A caller
     // that picks a server itself (ANDROID_ADB_SERVER_PORT=5037 adb …) gets it.
-    char khome[1024], kfile[1100], vend[1100];
-    if (!getenv("ANDROID_ADB_SERVER_PORT") && !getenv("ADB_SERVER_SOCKET")
-        && adb_key_home(khome, sizeof khome) && snprintf(kfile, sizeof kfile, "%s/.android/adbkey", khome) < (int)sizeof kfile
-        && access(kfile, R_OK) == 0) {
+    char khome[1024], vend[1100];
+    if (private_adb(khome, sizeof khome)) {
+        // Wait only through an active repair, never through backoff or a shell command.
+        // Numeric and bare disconnect bypass the daemon. Cancel the matching
+        // watcher(s) before adb removes the transport, including during backoff.
+        if (av[1] && !strcmp(av[1], "disconnect")) {
+            int gate = adb_lock(khome, "connect", LOCK_EX);
+            if (gate >= 0) {
+                char pattern[1152]; glob_t files = {0};
+                snprintf(pattern, sizeof pattern, "%s/127.0.0.1:*.lock", khome);
+                if (!glob(pattern, 0, NULL, &files)) {
+                    for (size_t i = 0; i < files.gl_pathc; i++) {
+                        const char *path = files.gl_pathv[i];
+                        const char *name = strrchr(path, '/') + 1;
+                        if (av[2] && (strlen(av[2]) + 5 != strlen(name) || strncmp(name, av[2], strlen(av[2])))) continue;
+                        int fd = open(path, O_WRONLY | O_NOFOLLOW | O_TRUNC);
+                        if (fd >= 0) {
+                            close(fd);
+                            // Even a dormant watcher must observe the cancellation marker.
+                            int wake = adb_wake_pipe(khome, (uint16_t)atoi(name + strlen("127.0.0.1:")), 0);
+                            if (wake >= 0) { ssize_t sent = write(wake, "w", 1); (void)sent; close(wake); }
+                        }
+                    }
+                }
+                globfree(&files); close(gate);
+            }
+        } else if (av[1] && strcmp(av[1], "connect")) {
+            int gate = adb_lock(khome, "connect", LOCK_SH);
+            if (gate >= 0) close(gate);
+        }
         const char *h = getenv("HOME");
         const char *uv = getenv("ADB_VENDOR_KEYS");
         if (h && snprintf(vend, sizeof vend, "%s/.android/adbkey%s%s", h, uv && *uv ? ":" : "", uv && *uv ? uv : "") < (int)sizeof vend)
@@ -569,6 +735,46 @@ static int run_adb(char **av) {
     return 127;
 #endif
 }
+
+#ifndef _WIN32
+static int managed_connect(char **av, const char *home, uint16_t srv, const char *phone, uint16_t port) {
+    int lock = adb_lock(home, "connect", LOCK_EX);
+    if (lock < 0) return run_adb(av);
+    if (adb_state(av[2]) == OFFLINE) adb_control("disconnect", av[2]);
+    pid_t pid = fork();
+    if (pid == 0) _exit(run_adb(av));
+    int status;
+    if (pid < 0 || waitpid(pid, &status, 0) < 0 || !WIFEXITED(status)) return 1;
+    if (WEXITSTATUS(status)) return WEXITSTATUS(status);
+    enum link_state state = adb_state(av[2]);
+    for (int i = 0; i < 50 && (state == HANDSHAKE || state == OFFLINE); i++) {
+        poll(NULL, 0, 100); state = adb_state(av[2]);
+    }
+    if (state != CONNECTED) {
+        fprintf(stderr, "adb: %s not online\n", av[2]);
+        ask_daemon(srv, phone, "disconnected", (char[128]){0}, 128, NULL, 0, 0);
+        return 1;
+    }
+    int watcher = adb_lock(home, av[2], LOCK_EX | LOCK_NB);
+    if (watcher >= 0 && fork() == 0) {
+        setsid(); signal(SIGPIPE, SIG_IGN);
+        // Don't keep the agent shell, pipes or other inherited fds open.
+        dup2(watcher, 3);
+        int sink = open("/dev/null", O_RDWR);
+        if (sink < 0) _exit(1);
+        for (int i = 0; i < 3; i++) dup2(sink, i);
+#if defined(__linux__) && defined(SYS_close_range)
+        if (syscall(SYS_close_range, 4, ~0U, 0) != 0)
+#endif
+        { long max = sysconf(_SC_OPEN_MAX); for (int fd = 4; fd < max; fd++) close(fd); }
+        watch_adb(home, srv, phone, port, av[2]);
+        char path[1100]; snprintf(path, sizeof path, "%s/%u.wake", home, port);
+        unlink(path);
+        _exit(0);
+    }
+    return 0;
+}
+#endif
 
 int cmd_adb(int argc, char **argv) {
     // argv: [adb|__adb, verb, target, rest…]. Only the addressing verbs can name
@@ -617,6 +823,13 @@ int cmd_adb(int argc, char **argv) {
         }
         snprintf(hostport, sizeof hostport, "127.0.0.1:%u", port);
         exec_argv[ea++] = hostport;
+#ifndef _WIN32
+        char home[1024];
+        if (!strcmp(verb, "connect") && argc == 3 && private_adb(home, sizeof home)) {
+            exec_argv[ea] = NULL;
+            return managed_connect(exec_argv, home, srv, target, port);
+        }
+#endif
         for (int i = 3; i < argc && ea < 62; i++) exec_argv[ea++] = argv[i];
     } else {
         for (int i = 2; i < argc && ea < 62; i++) exec_argv[ea++] = argv[i];

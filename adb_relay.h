@@ -97,6 +97,9 @@ void adb_relay_drop_streams(adb_relay_t *r);
 // server and key stay untouched; that key is still offered as a vendor key).
 #define ADB_KEY_SERVER_PORT "5038"
 // "<home>/.todoforai/adb"; 0 on failure.
+// Private, per-serial wake pipe. No new transport is created on a network event.
+int adb_wake_pipe(const char *home, uint16_t port, int create);
+void adb_relay_wake(adb_relay_t *r, const char *payload, size_t len);
 int adb_key_home(char *buf, size_t cap);
 // Store `payload.pem` (PKCS#1 PEM) as adb_key_home()/.android/adbkey, 0600.
 void adb_key_store(const char *payload, size_t len);
