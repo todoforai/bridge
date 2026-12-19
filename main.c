@@ -2806,7 +2806,6 @@ static void spawn_env(stdio_spawn_t *sp, const char *key, const char *value) {
 
 static void exec_stdio(void *opaque) {
     stdio_spawn_t *sp = opaque;
-    close(sp->pair[0]);
     int fd = sp->pair[1];
     for (int i = 0; i < sp->count; i++) {
         const char *k = sp->keys[i], *v = sp->values[i];
@@ -3312,7 +3311,7 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
                 RUN_FAIL_CLEANUP();
                 return send_error(e, NULL, 0, bid, bid_len, "SPAWN_FAILED", "cannot open stdio stream");
             }
-            int rc = bridge_pty_spawn_child(&s->pty, s->cwd, exec_stdio, &sp);
+            int rc = bridge_pty_spawn_child(&s->pty, s->cwd, sp.pair[1], exec_stdio, &sp);
             close(sp.pair[1]);
             if (rc) {
                 RUN_FAIL_CLEANUP();

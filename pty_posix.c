@@ -73,7 +73,7 @@ const char *bridge_pty_resolve_shell(const char *shell) {
 }
 
 static int spawn_child(bridge_pty_t *p, const char *shell, const char *cwd, int no_echo,
-                       void (*child)(void *), void *ctx) {
+                       int keep_fd, void (*child)(void *), void *ctx) {
     shell = bridge_pty_resolve_shell(shell);
     pthread_once(&env_once, spawn_env_init);
     // Pre-build termios so the slave starts in the desired mode. Setting echo
@@ -132,11 +132,12 @@ static int spawn_child(bridge_pty_t *p, const char *shell, const char *cwd, int 
     if (pid == 0) {
         // Long-lived spares must not keep sockets or other PTY masters open.
 #if defined(__linux__) && defined(SYS_close_range)
-        if (syscall(SYS_close_range, 3, ~0U, 0) != 0)
+        if ((keep_fd > 3 && syscall(SYS_close_range, 3, keep_fd - 1, 0) != 0) ||
+            syscall(SYS_close_range, keep_fd >= 3 ? keep_fd + 1 : 3, ~0U, 0) != 0)
 #endif
         {
             int limit = getdtablesize();
-            for (int fd = 3; fd < limit; fd++) close(fd);
+            for (int fd = 3; fd < limit; fd++) if (fd != keep_fd) close(fd);
         }
         // SIG_IGN dispositions survive exec. A bridge launched by nohup / a
         // service manager / `&` under a non-interactive shell ignores SIGINT
@@ -215,11 +216,11 @@ static int spawn_child(bridge_pty_t *p, const char *shell, const char *cwd, int 
 }
 
 int bridge_pty_spawn(bridge_pty_t *p, const char *shell, const char *cwd, int no_echo) {
-    return spawn_child(p, shell, cwd, no_echo, NULL, NULL);
+    return spawn_child(p, shell, cwd, no_echo, -1, NULL, NULL);
 }
 
-int bridge_pty_spawn_child(bridge_pty_t *p, const char *cwd, void (*child)(void *), void *ctx) {
-    return spawn_child(p, NULL, cwd, 1, child, ctx);
+int bridge_pty_spawn_child(bridge_pty_t *p, const char *cwd, int keep_fd, void (*child)(void *), void *ctx) {
+    return spawn_child(p, NULL, cwd, 1, keep_fd, child, ctx);
 }
 
 int bridge_pty_spawn_detached(const char *shell, const char *cmd, const char *cwd) {
