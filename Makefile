@@ -415,6 +415,15 @@ test-bg: | build
 	    $(DAEMON_TEST_DEPS) $(CORE)/noise/noise.c $(CORE)/noise/vendor/monocypher.c -lutil -lpthread
 	./build/test-bg
 
+# Local `run`: a loopback client runs commands through the RUN path; the frames come down its socket.
+.PHONY: test-local-run
+test-local-run: | build
+	$(CC) -O0 -g -Wall -Wextra -iquote . -I$(CORE)/noise -I$(CORE)/cli -I$(CORE)/login \
+	    -DBRIDGE_VERSION='"test"' -o build/test-local-run \
+	    test/test_local_run.c noise_ws.c identity.c identity_server.c cdp_local.c adb_relay.c shell_relay.c shell_cli.c $(WEBFETCH_SRCS) file_server.c subcmd.c tools.c json.c ws.c preview.c preview_ws.c jobs.c update.c cloud_ssh.c keep_awake.c \
+	    $(DAEMON_TEST_DEPS) $(CORE)/noise/noise.c $(CORE)/noise/vendor/monocypher.c -lutil -lpthread
+	./build/test-local-run
+
 # Static analysis: GCC analyzer + cppcheck + clang static analyzer (if present).
 # Only scans bridge sources, not vendored todoforai-c-core / monocypher.
 BRIDGE_SRCS := main.c pty_pool.c noise_ws.c identity.c subcmd.c shell_relay.c shell_cli.c $(WEBFETCH_SRCS) tools.c json.c ws.c env_path.c pty_posix.c jobs.c update.c policy.c cloud_ssh.c keep_awake.c bg_task.c

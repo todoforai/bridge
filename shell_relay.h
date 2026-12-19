@@ -27,6 +27,11 @@
 // answered "ok\n" once the backend took it (SHELL_READY), then raw bytes both ways
 // (SHELL_DATA each way) until either side closes. It has no deadline while open: it
 // ends with its client, the backend's SHELL_CLOSE, or the backend connection.
+// A `run` (a local agent's own shell commands, `tfa-agent`) is the one kind served
+// here and never relayed: {"kind":"run","token":…}\n, then the RUN wire of main.c,
+// one JSON frame per line each way (`run` up; `run_started` / `output` /
+// `step_awaiting_input` / `step_done` / `error` down). The command lives with its
+// connection: hanging up stops it, and so does a reconnect to the backend (the token is that link's). A refusal is the usual "error: <reason>\n".
 // An attach declares `size`; anything but exactly that many bytes before EOF
 // (a killed client, a shrinking file) is aborted and stored nowhere. Every
 // state has a deadline, so a stuck or hostile local client can't pin a slot.
@@ -71,6 +76,7 @@ typedef struct {
     int live;              // kind == "live"
     int fetch;             // kind == "fetch"; a cli once its request is sent
     int cli;               // kind == "cli": sized request up, then answered like a fetch
+    int local;             // kind == "run": frames to and from this daemon's own RUN path
     int pipe;              // kind == "pipe": a fetch with no size; once READY, bytes flow both ways until either side closes
     int replied;           // the error line is out; only the client's EOF is awaited
     char hdr[SHELL_HDR_CAP];
@@ -94,6 +100,12 @@ typedef int (*shell_busy_fn)(void *ctx);
 // 1 when the backend channel is up (authenticated).
 typedef int (*shell_ready_fn)(void *ctx);
 
+// A `run` stream. OPEN: `p` is its token, 0 refuses. LINE: one frame. CLOSE: the stream is gone (always follows
+// an accepted OPEN). BUSY: 1 while a command of it runs; a stream idle for SHELL_IDLE_MS is closed.
+enum { SHELL_LOCAL_OPEN, SHELL_LOCAL_LINE, SHELL_LOCAL_CLOSE, SHELL_LOCAL_BUSY };
+typedef int (*shell_local_fn)(void *ctx, uint32_t id, int ev, const char *p, size_t n);
+#define SHELL_LOCAL_LINE_MAX (1024 * 1024)   // one frame up (a command, base64)
+
 typedef struct {
     ws_fd_t listen_fd;
     uint16_t port;
@@ -102,10 +114,13 @@ typedef struct {
     shell_send_fn send;
     shell_busy_fn busy;
     shell_ready_fn ready;
+    shell_local_fn local;  // NULL: `run` is refused
     void *ctx;
 } shell_relay_t;
 
 // Opens the loopback listener (port 0 when that fails; the relay is then inert).
+// One frame down a `run` stream. -1: no such stream (its client left).
+int shell_relay_local_send(shell_relay_t *r, uint32_t id, const char *json, size_t len);
 void shell_relay_init(shell_relay_t *r, shell_send_fn send, shell_busy_fn busy, shell_ready_fn ready, void *ctx);
 void shell_relay_close_all(shell_relay_t *r);
 

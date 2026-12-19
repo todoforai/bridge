@@ -380,6 +380,9 @@ typedef struct {
     // Empty when nothing is staged.
     char wrapper_path[RUN_PATH_CAP];
     // Per-step routing (echoed in OUTPUT/STEP_DONE while running).
+    // Stream id of the local client that started this session (shell_relay.h `run`); 0 = the backend.
+    // Every frame about the session goes to it, and the session ends with it.
+    uint32_t local;
     char run_block_id[BLOCK_ID_CAP + 1];
     size_t run_block_id_len;
     int64_t deadline_ms;                 // 0 = no deadline
@@ -635,6 +638,9 @@ typedef struct {
     // TODOFORAI_API_TOKEN to PTY children (tfa-* auth without the user
     // shipping a real API key). Refresh = reconnect.
     char subagent_token[80];
+    // Local `run` clients (shell_relay.h): how many are connected, and the one whose frame is being handled.
+    int local_open;
+    uint32_t local_now;
 
     // Bridge's HTTP API URL, exported as TODOFORAI_API_URL so child CLIs
     // route to the SAME backend that minted the token.
@@ -920,7 +926,19 @@ static void debug_wire(const char *dir, long n, const char *s) {
     fprintf(stderr, "%s (%ld) %.*s\n", dir, n, (int)(n > 512 ? 512 : n), s);
 }
 
+static session_t *find_session(edge_t *e, const char *sid, size_t sid_len);
+// A frame for a local `run` client (shell_relay.h): the reply to the frame it just sent, or anything about its session.
+static uint32_t local_route(edge_t *e, const char *s, size_t n) {
+    if (e->local_now) return e->local_now;
+    const char *sid = NULL; size_t sl = 0;
+    if (!e->local_open || !json_get_str(s, n, "sessionId", &sid, &sl)) return 0;
+    session_t *ss = find_session(e, sid, sl);
+    return ss ? ss->local : 0;
+}
+
 static int send_json(edge_t *e, const char *s, size_t n) {
+    uint32_t local = local_route(e, s, n);
+    if (local) return shell_relay_local_send(&e->shell, local, s, n);
     if (e->ws.closed || !e->noise.handshake_done) return -1;
     debug_wire("→ send", (long)n, s);
     return noise_ws_send(&e->noise, &e->ws, (const uint8_t *)s, n);
@@ -3003,6 +3021,7 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
             s->project_id[0] = '\0';
             s->last_active_ms = monotonic_ms();
             s->one_shot = 1;
+            s->local = e->local_now;
             created = 1;
             fprintf(stderr, "PTY %s %s (run, one-shot)\n", adopted ? "adopted" : "spawned", s->session_id);
         } else {
@@ -4327,6 +4346,45 @@ static void service_sessions_linked(edge_t *e) {
     if (link_up(e)) service_sessions(e);
 }
 
+// shell_relay.h `run`: a local agent (tfa-agent) runs its own commands through the RUN path above, with the frames
+// going down its socket instead of to the backend. Only a process started from one of this bridge's shells has the
+// token. One-shot foreground runs only: nothing here outlives the connection.
+static int local_run_cb(void *ctx, uint32_t id, int ev, const char *p, size_t n) {
+    edge_t *e = ctx;
+    if (ev == SHELL_LOCAL_OPEN) {
+        size_t tl = strlen(e->subagent_token);
+        if (!tl || n != tl || memcmp(p, e->subagent_token, tl) != 0) return 0;
+        e->local_open++;
+        return 1;
+    }
+    if (ev == SHELL_LOCAL_BUSY) {
+        for (int i = 0; i < g_max_sessions; i++) if (e->sessions[i].active && e->sessions[i].local == id) return 1;
+        return 0;
+    }
+    if (ev == SHELL_LOCAL_CLOSE) {
+        e->local_open--;
+        for (int i = 0; i < g_max_sessions; i++) {
+            session_t *s = &e->sessions[i];
+            if (!s->active || s->local != id) continue;
+            fprintf(stderr, "local run client left: closing %s\n", s->session_id);
+            s->local = 0;
+            s->one_shot = 1;
+            bridge_pty_kill_tree(&s->pty);   // the command too, not only its shell
+            run_finish(s);
+        }
+        return 1;
+    }
+    const char *type = NULL, *v = NULL; size_t tl = 0, vl = 0; int flag = 0;
+    e->local_now = id;
+    if (!json_get_str(p, n, "type", &type, &tl) || tl != 3 || memcmp(type, "run", 3) != 0 ||
+        json_get_str(p, n, "sessionId", &v, &vl) || json_get_bool(p, n, "detached", &flag) ||
+        json_get_bool(p, n, "background", &flag) || json_get_bool(p, n, "backgroundOnPark", &flag))
+        send_error(e, NULL, 0, NULL, 0, "UNSUPPORTED", "a local client sends plain one-shot `run` frames only");
+    else handle_command(e, p, n);
+    e->local_now = 0;
+    return 1;
+}
+
 static void on_ws_msg(uint8_t op, const uint8_t *data, size_t len, void *ctx) {
     edge_t *e = ctx;
     if (op != WS_OP_BINARY) return;
@@ -5233,6 +5291,7 @@ int bridge_main(int argc, char **argv) {
     adb_relay_init(&e->adb, adb_send_cb, adb_busy_cb, e);
     preview_ws_init(&e->preview_ws, adb_send_cb, adb_busy_cb, e);
     shell_relay_init(&e->shell, adb_send_cb, adb_busy_cb, shell_ready_cb, e);
+    e->shell.local = local_run_cb;
     bridge_identity_server_set_adb_hook(adb_hook_cb, adb_last_error_cb, adb_forget_cb, e);
     cdp_local_init(cdpl_grant_cb);
     bridge_identity_server_set_cdp_hook(cdp_local_accept);

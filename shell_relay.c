@@ -49,6 +49,7 @@ enum {
     ST_WAIT,      // EOF seen, SHELL_END sent: waiting for SHELL_CLOSE
     ST_FETCH,     // fetch: waiting for READY / DATA / CLOSE from the backend
     ST_FLUSH,     // fetch: backend done; close once the out queue is written
+    ST_LOCAL,     // run: frames both ways until the client leaves
 };
 
 void shell_relay_init(shell_relay_t *r, shell_send_fn send, shell_busy_fn busy, shell_ready_fn ready, void *ctx) {
@@ -135,7 +136,7 @@ static void fetch_flush(shell_stream_t *s) {
     }
     if (off) {
         memmove(s->outq, s->outq + off, s->outq_len - off); s->outq_len -= off;
-        if (!s->pipe || s->state == ST_FLUSH) s->deadline_ms = ws_monotonic_ms() + SHELL_IDLE_MS;
+        if ((!s->pipe && !s->local) || s->state == ST_FLUSH) s->deadline_ms = ws_monotonic_ms() + SHELL_IDLE_MS;
     }
     if (s->state == ST_FLUSH && !s->outq_len) stream_free(s);
 }
@@ -175,8 +176,46 @@ static void fail(shell_stream_t *s, const char *err) {
     s->deadline_ms = ws_monotonic_ms() + SHELL_DRAIN_MS;
 }
 
+// ── run: this daemon's own RUN path, for a local client ──
+
+static void local_end(shell_relay_t *r, shell_stream_t *s) {
+    uint32_t id = s->id;
+    stream_free(s);
+    (void)r->local(r->ctx, id, SHELL_LOCAL_CLOSE, NULL, 0);
+}
+
+int shell_relay_local_send(shell_relay_t *r, uint32_t id, const char *json, size_t len) {
+    for (int i = 0; i < SHELL_MAX_STREAMS; i++) {
+        shell_stream_t *s = &r->streams[i];
+        if (s->fd == WS_INVALID_FD || s->id != id || s->state != ST_LOCAL) continue;
+        // A client that stopped reading: hang up, the next poll ends the stream (and its command).
+        if (fetch_push(s, json, len) != 0 || fetch_push(s, "\n", 1) != 0) shutdown(s->fd, 2);
+        return 0;
+    }
+    return -1;
+}
+
+// Whole lines are frames. A frame may end the stream (its reply fills the queue), so re-check after each.
+static void local_feed(shell_relay_t *r, shell_stream_t *s, const uint8_t *p, size_t n) {
+    uint32_t id = s->id;
+    char *grown = s->llen + n > SHELL_LOCAL_LINE_MAX ? NULL : realloc(s->lbuf, s->llen + n);
+    if (!grown) { local_end(r, s); return; }
+    s->lbuf = grown;
+    memcpy(s->lbuf + s->llen, p, n);
+    s->llen += n;
+    size_t at = 0;
+    for (char *nl; (nl = memchr(s->lbuf + at, '\n', s->llen - at)); at = (size_t)(nl - s->lbuf) + 1) {
+        if (nl > s->lbuf + at) (void)r->local(r->ctx, id, SHELL_LOCAL_LINE, s->lbuf + at, (size_t)(nl - (s->lbuf + at)));
+        if (s->fd == WS_INVALID_FD || s->id != id) return;
+    }
+    memmove(s->lbuf, s->lbuf + at, s->llen - at);
+    s->llen -= at;
+}
+
 void shell_relay_close_all(shell_relay_t *r) {
-    for (int i = 0; i < SHELL_MAX_STREAMS; i++) stream_free(&r->streams[i]);
+    for (int i = 0; i < SHELL_MAX_STREAMS; i++) {
+        if (r->streams[i].state == ST_LOCAL) local_end(r, &r->streams[i]); else stream_free(&r->streams[i]);
+    }
     if (r->listen_fd != WS_INVALID_FD) sr_close(r->listen_fd);
     r->listen_fd = WS_INVALID_FD;
     r->port = 0;
@@ -186,7 +225,8 @@ void shell_relay_drop_streams(shell_relay_t *r, const char *why) {
     for (int i = 0; i < SHELL_MAX_STREAMS; i++) {
         shell_stream_t *s = &r->streams[i];
         if (s->fd == WS_INVALID_FD) continue;
-        if (s->state == ST_WAIT) reply(s, why);
+        if (s->state == ST_LOCAL) local_end(r, s);   // its token went with the old link
+        else if (s->state == ST_WAIT) reply(s, why);
         else if (s->state != ST_DRAIN && s->state != ST_FLUSH) fail(s, why);
     }
 }
@@ -329,6 +369,15 @@ static void open_stream(shell_relay_t *r, shell_stream_t *s, const char *hdr, si
         size_t vl = 0;
         if (!json_get_str_decoded(hdr, len, keys[i], vals[i], sizeof vals[i], &vl)) vals[i][0] = '\0';
     }
+    if (strcmp(vals[0], "run") == 0) {
+        s->fetch = 1;   // a refusal is answered at once
+        if (!r->ready || !r->ready(r->ctx)) { fail(s, "bridge is not connected to the backend"); return; }
+        if (!r->local || !r->local(r->ctx, s->id, SHELL_LOCAL_OPEN, vals[1], strlen(vals[1]))) { fail(s, "not a shell of this bridge"); return; }
+        s->fetch = 0; s->local = 1;
+        s->state = ST_LOCAL;
+        s->deadline_ms = 0;
+        return;
+    }
     s->pipe = strcmp(vals[0], "pipe") == 0;
     s->fetch = s->pipe || strcmp(vals[0], "fetch") == 0;
     s->cli = strcmp(vals[0], "cli") == 0;
@@ -393,6 +442,10 @@ static void on_readable(shell_relay_t *r, shell_stream_t *s) {
         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return;
 #endif
     }
+    if (s->state == ST_LOCAL) {
+        if (n > 0) local_feed(r, s, raw, (size_t)n); else local_end(r, s);
+        return;
+    }
     if (s->fetch && s->state != ST_HDR) {
         // A fetch client only reads; EOF/RST from it = it gave up (killed, ^C).
         // An open pipe's bytes go up; its EOF is its process ending.
@@ -435,6 +488,7 @@ static void on_readable(shell_relay_t *r, shell_stream_t *s) {
         s->hdr_len += take;
         if (!nl) return;
         open_stream(r, s, s->hdr, s->hdr_len);
+        if (s->state == ST_LOCAL && take + 1 < (size_t)n) local_feed(r, s, raw + take + 1, (size_t)n - take - 1);
         if (s->state != ST_STREAM) return;   // fetch: nothing more to read
         off = take + 1;
     }
@@ -471,10 +525,14 @@ void shell_relay_service(shell_relay_t *r, const struct pollfd *pfds, size_t fir
             shell_stream_t *s = &r->streams[i];
             if (s->fd != p->fd || s->fd == WS_INVALID_FD) continue;
             if (p->revents & POLLOUT) {
-                uint32_t id = s->id; int open = s->state == ST_FETCH;
+                uint32_t id = s->id; int open = s->state == ST_FETCH, local = s->state == ST_LOCAL;
                 fetch_flush(s);
                 // The client died mid-write: the backend still holds the stream (a pipe has no deadline there).
-                if (s->fd == WS_INVALID_FD) { if (open) (void)send_abort(r, id); break; }
+                if (s->fd == WS_INVALID_FD) {
+                    if (open) (void)send_abort(r, id);
+                    if (local) (void)r->local(r->ctx, id, SHELL_LOCAL_CLOSE, NULL, 0);
+                    break;
+                }
             }
             if (p->revents & (POLLIN | POLLHUP | POLLERR)) {
                 // Waiting for the backend: only a full hang-up matters (client gone).
@@ -491,7 +549,13 @@ void shell_relay_tick(shell_relay_t *r) {
     for (int i = 0; i < SHELL_MAX_STREAMS; i++) {
         shell_stream_t *s = &r->streams[i];
         if (s->fd == WS_INVALID_FD) continue;
-        if (s->deadline_ms && now_ms >= s->deadline_ms) {
+        if (s->state == ST_LOCAL) {
+            // Connected with nothing running: the slot is shared with every other kind.
+            if (r->local(r->ctx, s->id, SHELL_LOCAL_BUSY, NULL, 0)) s->deadline_ms = 0;
+            else if (!s->deadline_ms) s->deadline_ms = now_ms + SHELL_IDLE_MS;
+            else if (now_ms >= s->deadline_ms) local_end(r, s);
+        }
+        else if (s->deadline_ms && now_ms >= s->deadline_ms) {
             if (s->state == ST_FETCH) { (void)send_abort(r, s->id); fetch_finish(s, "no answer from the backend"); }
             else if (s->state == ST_FLUSH) stream_free(s);   // client stopped reading
             else if (s->state == ST_WAIT) reply(s, "no answer from the backend");
@@ -509,6 +573,7 @@ void shell_relay_on_close(shell_relay_t *r, const char *payload, size_t len) {
     for (int i = 0; i < SHELL_MAX_STREAMS; i++) {
         shell_stream_t *s = &r->streams[i];
         if (s->fd == WS_INVALID_FD || s->id != (uint32_t)id) continue;
+        if (s->state == ST_LOCAL) return;
         char err[200]; size_t el = 0;
         int has_err = json_get_str_decoded(payload, len, "error", err, sizeof err, &el);
         if (s->state == ST_FETCH) fetch_finish(s, has_err ? err : (s->ready && !s->pipe && s->got != s->size ? "short body" : NULL));
