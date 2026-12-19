@@ -1,6 +1,7 @@
 // Loopback CDP mux (cdp_local.c) through the real identity-server accept path:
 // SHA-1/HMAC vectors, extension mutual auth, probe 200/404, client routing,
-// broadcast, close propagation, wrong proof, grant, token rotation.
+// broadcast, close propagation, wrong proof, grant, token rotation,
+// workspace-scoped tokens and their revocation.
 // Build+run: make test-cdp-local
 #include <arpa/inet.h>
 #include <assert.h>
@@ -166,9 +167,11 @@ int main(void) {
     bridge_identity_server_set_cdp_hook(cdp_local_accept);
 
     char th[41]; sha("TOKEN_A", th);
-    assert(cdp_local_grant("res-a", SECRET, th) == 0);
-    assert(cdp_local_grant("bad id!", SECRET, th) != 0);
-    assert(cdp_local_grant("res-x", "short", th) != 0);
+    assert(cdp_local_grant("res-a", SECRET, th, NULL) == 0);
+    assert(cdp_local_grant("bad id!", SECRET, th, NULL) != 0);
+    assert(cdp_local_grant("res-x", "short", th, NULL) != 0);
+    assert(cdp_local_grant("res-a", SECRET, th, "not-a-hash") != 0);
+    assert(cdp_local_grant("res-a", SECRET, th, "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz") != 0);   // 40 chars, not hex
 
     // No extension yet: probe 404, upgrade 404.
     assert(http("GET /cdp-local/cdp?token=TOKEN_A HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n") == 404);
@@ -234,6 +237,71 @@ int main(void) {
     expect_close(c1, 4403); close(c1);
     assert(ws_recv(ext, m, sizeof m, &op) == -1);
 
+    // Workspace-scoped tokens: accepted only while the backend lists their hash.
+    {
+        const char *SA = "s.user-1.proj-a.sigA", *SB = "s.user-1.proj-b.sigB";
+        char ha[41], hb[41], both[82], req[160];
+        sha(SA, ha); sha(SB, hb); snprintf(both, sizeof both, "%s,%s", ha, hb);
+        snprintf(req, sizeof req, "GET /cdp-local/cdp?token=%s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", SA);
+        assert(http(req) == 404);
+        assert(cdp_local_grant("res-a", SECRET, th, both) == 0);
+        assert(cdp_local_count(1) == 1);   // same secret + token: the extension stays
+        assert(http(req) == 200);
+        char path[96];
+        snprintf(path, sizeof path, "/cdp-local/cdp?token=%s", SA);
+        int sa = ws_open(path, NULL); assert(sa > 0);
+        assert(ws_recv(ext, m, sizeof m, &op) == 1 && strncmp(m, "open local:", 11) == 0);
+        char ida[40]; sscanf(m + 5, "%39s", ida);
+        snprintf(path, sizeof path, "/cdp-local/cdp?token=%s", SB);
+        int sb = ws_open(path, NULL); assert(sb > 0);
+        assert(ws_recv(ext, m, sizeof m, &op) == 1);
+        int raw = ws_open("/cdp-local/cdp?token=TOKEN_A", NULL); assert(raw > 0);
+        assert(ws_recv(ext, m, sizeof m, &op) == 1);
+        // proj-a revoked: its client is cut (the extension hears it), the others stay.
+        assert(cdp_local_grant("res-a", SECRET, th, hb) == 0);
+        expect_close(sa, 4403); close(sa);
+        snprintf(want, sizeof want, "close %s", ida); expect(ext, want);
+        assert(http(req) == 404);
+        assert(cdp_local_count(0) == 2 && cdp_local_count(1) == 1);
+        // An older backend (no list) drops every scoped client, never the owner's.
+        assert(cdp_local_grant("res-a", SECRET, th, NULL) == 0);
+        expect_close(sb, 4403); close(sb);
+        assert(ws_recv(ext, m, sizeof m, &op) == 1 && strncmp(m, "close local:", 12) == 0);
+        assert(cdp_local_count(0) == 1);
+        close(raw);
+        assert(ws_recv(ext, m, sizeof m, &op) == 1 && strncmp(m, "close local:", 12) == 0);
+        // A full list fits; one more, a trailing or a doubled comma is refused whole.
+        char many[(CDPL_MAX_SCOPED + 1) * 41 + 1] = "";
+        for (int k = 0; k < CDPL_MAX_SCOPED; k++) { strcat(many, k ? "," : ""); strcat(many, k ? hb : ha); }
+        assert(cdp_local_grant("res-a", SECRET, th, many) == 0);
+        assert(http(req) == 200);
+        strcat(many, ","); assert(cdp_local_grant("res-a", SECRET, th, many) != 0);
+        strcat(many, ha); assert(cdp_local_grant("res-a", SECRET, th, many) != 0);
+        snprintf(many, sizeof many, "%s,,%s", ha, hb); assert(cdp_local_grant("res-a", SECRET, th, many) != 0);
+        assert(http(req) == 200);   // a refused call changes nothing
+
+        // The list is a lease: unrenewed for the TTL it lapses and its client is cut;
+        // the owner's token never lapses.
+        snprintf(path, sizeof path, "/cdp-local/cdp?token=%s", SA);
+        sa = ws_open(path, NULL); assert(sa > 0);
+        assert(ws_recv(ext, m, sizeof m, &op) == 1);
+        raw = ws_open("/cdp-local/cdp?token=TOKEN_A", NULL); assert(raw > 0);
+        assert(ws_recv(ext, m, sizeof m, &op) == 1);
+        cdpl_scoped_ttl_ms = 400;
+        assert(cdp_local_grant("res-a", SECRET, th, ha) == 0);
+        for (int k = 0; k < 5; k++) tick(50);
+        assert(cdp_local_grant("res-a", SECRET, th, ha) == 0);   // renewed in time
+        for (int k = 0; k < 5; k++) tick(50);                     // 500 ms since the first call
+        assert(cdp_local_count(0) == 2);
+        for (int k = 0; k < 5; k++) tick(50);                     // 500 ms unrenewed
+        expect_close(sa, 4403); close(sa);
+        assert(ws_recv(ext, m, sizeof m, &op) == 1 && strncmp(m, "close local:", 12) == 0);
+        assert(http(req) == 404 && cdp_local_count(0) == 1 && cdp_local_count(1) == 1);
+        close(raw);
+        assert(ws_recv(ext, m, sizeof m, &op) == 1 && strncmp(m, "close local:", 12) == 0);
+        cdpl_scoped_ttl_ms = CDPL_SCOPED_TTL_MS;
+    }
+
     // Extension drop takes clients with it (4004).
     c1 = ws_open("/cdp-local/cdp?token=TOKEN_A", NULL);
     assert(ws_recv(ext, m, sizeof m, &op) == 1);
@@ -246,10 +314,10 @@ int main(void) {
     // Token rotation: re-grant with a new hash cuts the live extension (4003).
     ext = ext_auth("res-a", SECRET);
     mac(SECRET, "bridge|en0nce", p); snprintf(want, sizeof want, "ok %s", p); expect(ext, want);
-    assert(cdp_local_grant("res-a", SECRET, th) == 0);   // same → kept
+    assert(cdp_local_grant("res-a", SECRET, th, NULL) == 0);   // same → kept
     assert(cdp_local_count(1) == 1);
     char th2[41]; sha("TOKEN_A2", th2);
-    assert(cdp_local_grant("res-a", SECRET, th2) == 0);
+    assert(cdp_local_grant("res-a", SECRET, th2, NULL) == 0);
     expect_close(ext, 4003); close(ext);
     for (int i = 0; i < 20; i++) tick(5);
     assert(cdp_local_count(1) == 0);

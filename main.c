@@ -3990,10 +3990,10 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
                               token, e->identity_port, size);
             send_function_call_result(e, req, req_len, aid, aid_len, eid, eid_len, result, (size_t)rn);
         } else if (fn_len == 9 && memcmp(fn, "cdp_local", 9) == 0) {
-            // args: {resourceId, secret, tokenHash}. The backend vouches that
-            // this machine's browser extension (RESOURCE_HOST) may meet us on
-            // the loopback port (cdp_local.h). Result: {port}.
-            char rid[129], sec[129], th[41]; size_t l1 = 0, l2 = 0, l3 = 0;
+            // args: {resourceId, secret, tokenHash, scopedHashes?}. The backend
+            // vouches that this machine's browser extension (RESOURCE_HOST) may
+            // meet us on the loopback port (cdp_local.h). Result: {port}.
+            char rid[129], sec[129], th[41], sh[CDPL_MAX_SCOPED * 41 + 1] = ""; size_t l1 = 0, l2 = 0, l3 = 0, l4 = 0;
             if (e->identity_fd == WS_INVALID_FD) {
                 send_function_call_error(e, req, req_len, aid, aid_len, eid, eid_len,
                                          "cdp_local: loopback port not held by this bridge");
@@ -4002,7 +4002,10 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
             if (!args || !json_get_str_decoded(args, args_len, "resourceId", rid, sizeof rid, &l1)
                 || !json_get_str_decoded(args, args_len, "secret", sec, sizeof sec, &l2)
                 || !json_get_str_decoded(args, args_len, "tokenHash", th, sizeof th, &l3)
-                || cdp_local_grant(rid, sec, th) != 0) {
+                // Absent (older backend) = none; present must be a string that fits whole.
+                || (json_get_type(args, args_len, "scopedHashes") != JT_NONE
+                    && (!json_get_str_decoded(args, args_len, "scopedHashes", sh, sizeof sh, &l4) || l4 != strlen(sh)))
+                || cdp_local_grant(rid, sec, th, sh) != 0) {
                 noise_wipe(sec, sizeof sec);
                 send_function_call_error(e, req, req_len, aid, aid_len, eid, eid_len, "cdp_local requires args.resourceId, secret, tokenHash");
                 return 0;

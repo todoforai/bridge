@@ -8,13 +8,20 @@
 //
 // Trust: the loopback port is no gate (any local process may dial it).
 //  - The backend mints a secret S per (browser, this bridge) and hands it to
-//    us over Noise (function `cdp_local` {resourceId, secret, tokenHash}) and
+//    us over Noise (function `cdp_local` {resourceId, secret, tokenHash,
+//    scopedHashes}) and
 //    to the extension over its resource socket (CDP_LOCAL). Extension and
 //    bridge prove S to each other (HMAC-SHA1 over fresh nonces), so a process
 //    squatting the port can neither drive the browser nor pose as it.
 //  - A CDP client presents the browser's cdpToken, like on the cloud path;
-//    we keep only tokenHash = hex SHA1(token) and route by it. Grantee tokens
-//    hash differently and stay on the cloud path, where access is checked.
+//    we keep only tokenHash = hex SHA1(token) and route by it. A run inside a
+//    workspace holds a token derived from it (`s.<user>.<project>.<mac>`): the
+//    backend checks that workspace's access and names the hashes it vouches
+//    for in scopedHashes, each call replacing the list, so a revoke cuts the
+//    clients that came in on a dropped hash (4403). The list is a lease: with
+//    no call for CDPL_SCOPED_TTL_MS it lapses the same way, so a revoke we
+//    never heard of (backend unreachable) still ends. Any other token (another
+//    user's, an unlisted workspace) stays on the cloud path.
 //    The guard only dials us when TODOFORAI_CDP_LOCAL_PORT is in its env,
 //    which a RUN gets only from the bridge holding the port (not a squatter).
 //
@@ -46,6 +53,8 @@
 #include <stdint.h>
 
 #define CDPL_MAX_CONNS   64                    // extensions + clients
+#define CDPL_MAX_SCOPED  16                    // workspace-scoped token hashes per browser
+#define CDPL_SCOPED_TTL_MS 300000              // scoped hashes lapse unless the backend repeats them
 #define CDPL_MAX_MSG     (64u * 1024 * 1024)   // one WS message (screenshots are big)
 #define CDPL_TX_MAX      (256u * 1024 * 1024)  // queued for one slow peer, then drop it
 #define CDPL_AUTH_MS     5000                  // extension: upgrade → auth
@@ -58,7 +67,10 @@ typedef int (*cdp_local_grant_fn)(const char *path, char *out, size_t cap, char 
 void cdp_local_init(cdp_local_grant_fn file_grant);
 // Backend's `cdp_local` call. Same resource again keeps its live extension
 // unless tokenHash changed (token rotated → its clients are cut). 0 / -1.
-int  cdp_local_grant(const char *resource_id, const char *secret, const char *token_hash);
+// scoped_hashes: comma-separated hex SHA1s of the workspace-scoped tokens to
+// accept for the next CDPL_SCOPED_TTL_MS (NULL or "" = none; at most
+// CDPL_MAX_SCOPED lowercase-hex hashes).
+int  cdp_local_grant(const char *resource_id, const char *secret, const char *token_hash, const char *scoped_hashes);
 // Identity-server hook (identity_server.h): takes ownership of `fd`, a
 // non-blocking socket whose request head was already read. `ext` = the
 // /cdp-local/ext endpoint; else token/todo_id come from the /cdp-local/cdp
@@ -74,6 +86,7 @@ void cdp_local_close_all(void);
 int  cdp_local_count(int ext);  // live extensions (ext=1) / clients (ext=0)
 
 // Exposed for tests.
+extern int64_t cdpl_scoped_ttl_ms;   // CDPL_SCOPED_TTL_MS
 void cdpl_sha1(const uint8_t *m, size_t n, uint8_t out[20]);
 void cdpl_hmac_sha1(const uint8_t *key, size_t klen, const uint8_t *msg, size_t mlen, uint8_t out[20]);
 

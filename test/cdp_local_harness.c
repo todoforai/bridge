@@ -1,7 +1,7 @@
 // E2E harness for the loopback CDP mux: the real identity server + cdp_local
 // + file_server on PORT (argv[1]), without the backend link. The test driver
 // plays the backend's `cdp_local` call on stdin:
-//   grant <resourceId> <secret> <tokenHash>   → prints "ok" / "err"
+//   grant <resourceId> <secret> <tokenHash> [scopedHashes]   → prints "ok" / "err"
 // Used by browser-extension/test/local-cdp.e2e.ts. Build: make cdp-local-harness
 #include <poll.h>
 #include <stdio.h>
@@ -31,7 +31,7 @@ int main(int argc, char **argv) {
     bridge_identity_server_set_cdp_hook(cdp_local_accept);
     setvbuf(stdout, NULL, _IOLBF, 0);
     printf("listening %u\n", g_port);
-    char line[512]; size_t ll = 0;
+    char line[1280]; size_t ll = 0;   // one full grant: 16 scoped hashes
     for (;;) {
         struct pollfd p[80]; size_t n = 2;
         p[0] = (struct pollfd){ .fd = lfd, .events = POLLIN };
@@ -46,9 +46,9 @@ int main(int argc, char **argv) {
                 char *nl;
                 while ((nl = strchr(line, '\n'))) {
                     *nl = '\0';
-                    char rid[160], sec[160], th[64];
-                    if (sscanf(line, "grant %159s %159s %63s", rid, sec, th) == 3)
-                        puts(cdp_local_grant(rid, sec, th) == 0 ? "ok" : "err");
+                    char rid[160], sec[160], th[64], sh[CDPL_MAX_SCOPED * 41 + 1] = "";
+                    if (sscanf(line, "grant %159s %159s %63s %656s", rid, sec, th, sh) >= 3)
+                        puts(cdp_local_grant(rid, sec, th, sh) == 0 ? "ok" : "err");
                     ll -= (size_t)(nl + 1 - line);
                     memmove(line, nl + 1, ll + 1);
                 }
