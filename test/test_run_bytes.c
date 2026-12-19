@@ -28,11 +28,27 @@ static char g_error[256];
 static char g_staged[1024];  // staged base path of the last RUN ("" = none)
 static int  g_unlink_staged;  // test hook: delete the staged command file before the shell reads it
 
+#ifdef __linux__
+#include <fcntl.h>
+#include <errno.h>
+// Only redirect this test process's staging writes, never fill the host disk.
+static const char *full_suffix;
+static int deny_stage;
+static int test_open(const char *path, int flags, ...) {
+    if (full_suffix && strstr(path, "/tfa-run-") && strstr(path, full_suffix)) {
+        if (deny_stage) { errno = EACCES; return -1; }
+        return open("/dev/full", O_WRONLY | O_CLOEXEC);
+    }
+    return open(path, flags, 0600);
+}
+#define open test_open
+#endif
 static int test_capture(const char *json, size_t len);
 #define noise_ws_send bridge_test_noise_send
 #define bridge_main bridge_main_unused
 #include "../main.c"
 #undef main
+#undef open
 
 int bridge_test_noise_send(noise_ws_t *n, ws_t *w, const uint8_t *pt, size_t pt_len) {
     (void)n; (void)w;
@@ -175,6 +191,22 @@ static void suite(edge_t *e) {
 
     check("short command staged too", RUN("echo tiny") && has("tiny") && g_staged[0]);
 
+#ifdef __linux__
+    full_suffix = ".cmd";
+    check("ENOSPC: fileless recovery, quoting and status",
+          RUN("printf '%s' \"it's ok\"; exit 7") && !g_staged[0] && has("it's ok") && g_code == 7);
+    check("ENOSPC: malformed input stays inside step",
+          RUN("echo 'unfinished") && g_code != 0);
+    check("ENOSPC: next command still works", RUN("df -h / | head -1; echo recovered") && has("recovered"));
+    check("ENOSPC: large payload refused", !run_cmd(e, big, 5000) && !strcmp(g_error, "STAGE_FAILED"));
+    deny_stage = 1;
+    check("permission errors do not bypass staging", !RUN("echo wrong") && !strcmp(g_error, "STAGE_FAILED"));
+    deny_stage = 0;
+    full_suffix = ".sh";
+    check("wrapper ENOSPC: execute once", RUN("printf exactly-once") && !strcmp(g_out, "exactly-once"));
+    full_suffix = NULL;
+    check("normal staging resumes", RUN("echo restored") && has("restored") && g_staged[0]);
+#endif
     // A staged file that vanished before the shell read it: a failure, not a silent 0.
     {
         g_unlink_staged = 1;

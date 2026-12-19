@@ -193,6 +193,28 @@ int main(void) {
     CHECK(child_count() == base_children, "shutdown reaps all spares (children=%d base=%d)", child_count(), base_children);
     CHECK(g_errors == 0, "no ERROR frames (%d)", g_errors);
 
+    // A shell that exits before the marker must not trigger a 12-process storm.
+    // Fail twice, then become a normal shell without restarting the bridge.
+    char probe[] = "/tmp/pool-probe-XXXXXX";
+    int fd = mkstemp(probe); assert(fd >= 0);
+    FILE *script = fdopen(fd, "w"); assert(script);
+    fputs("#!/bin/sh\necho x >> \"$0.log\"\n"
+          "[ $(wc -l < \"$0.log\") -ge 3 ] || exit 1\nexec /bin/sh\n", script);
+    assert(!fclose(script) && !chmod(probe, 0700));
+    char log[128]; snprintf(log, sizeof log, "%s.log", probe);
+    setenv("BRIDGE_SPARES", "3", 1);
+    int64_t start = monotonic_ms();
+    pty_pool_init(probe, init_line, in_n);
+    CHECK(!pump_until(e, pool_ready, 500), "bad shell does not fill the pool");
+    struct stat stats;
+    CHECK(!stat(log, &stats) && stats.st_size == 2, "only one initial probe");
+    send_run(e, "echo cold-during-backoff", "/tmp");
+    CHECK(pump_until(e, no_active, 1000) && strstr(g_out, "cold-during-backoff"), "cold RUN not blocked by retry");
+    CHECK(pump_until(e, pool_full, 6000) && monotonic_ms() - start >= 2990,
+          "1s + 2s backoff then automatic recovery");
+    pty_pool_shutdown();
+    unlink(log); unlink(probe);
+
     rmdir(dir);
     free(e->sessions); free(e);
     if (fails) fprintf(stderr, "\n%d check(s) failed\n", fails);

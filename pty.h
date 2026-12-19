@@ -43,6 +43,9 @@ int bridge_pty_spawn_child(bridge_pty_t *p, const char *cwd, void (*child)(void 
 // static buffer. Used by identity reporting and the RUN cmd.exe pre-check so
 // all three always agree.
 const char *bridge_pty_resolve_shell(const char *shell);
+#ifdef _WIN32
+int bridge_pty_is_cmd(const char *sh);
+#endif
 
 // Spawn `shell` in a new PTY. `cwd` may be NULL. If `no_echo`, the slave
 // terminal starts with ECHO/ECHOE/ECHOK cleared (used by RUN to keep wrapper

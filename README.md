@@ -259,7 +259,14 @@ GNU/BSD/macOS userspace; no extra installation needed.
 - The bridge keeps 12 single-use PTYs ready by default. Set `BRIDGE_SPARES`
   to 0–12 before startup (0 disables prewarming). A background worker refills
   the pool; an empty pool starts a fresh shell immediately. Only an explicit
-  `sessionId` can address an existing session.
+  `sessionId` can address an existing session. A single shell probes readiness
+  at startup and after a failed launch. Retries wait 1, 2, 4, 8, 16, 30 and
+  then 60 seconds; a ready prompt restores parallel refill.
+
+- POSIX: if staging a command fails because the temp filesystem is full or
+  over quota, short commands (up to 4096 bytes) can run directly through the
+  PTY. Normal workspace checks still apply. Use `df -h /tmp` and `df -i /tmp`
+  to diagnose space or inode exhaustion. The next RUN tries regular staging.
 
 - POSIX agent commands use `/bin/bash`, then `/usr/bin/bash`, falling back to
   `/bin/sh` if neither is executable. Set `BRIDGE_SHELL` to an absolute path
