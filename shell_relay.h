@@ -107,10 +107,6 @@ typedef struct {
 
 // Opens the loopback listener (port 0 when that fails; the relay is then inert).
 void shell_relay_init(shell_relay_t *r, shell_send_fn send, shell_busy_fn busy, shell_ready_fn ready, void *ctx);
-#ifndef _WIN32
-int shell_relay_pair(shell_relay_t *r, int pair[2], uint32_t *id);
-int shell_client_pipe(int fd, const char *name);
-#endif
 void shell_relay_close_all(shell_relay_t *r);
 
 // poll() integration, like adb_relay.

@@ -145,71 +145,6 @@ static edge_t *mk_edge(void) {
 
 #define CHECK(cond, ...) do { if (!(cond)) { fprintf(stderr, "  FAIL: " __VA_ARGS__); fprintf(stderr, "\n"); fails++; } } while (0)
 
-#ifndef _WIN32
-// Real RUN → shell relay → agent. Only the remote backend is simulated.
-static long stream;
-static char answer[4096];
-static int pipe_frame(void *ctx, const char *json, size_t len) {
-    (void)ctx;
-    const char *p, *b; size_t n, l;
-    assert(json_get_obj(json, len, "payload", &p, &n));
-    if (json_get_str(p, n, "b64", &b, &l)) {
-        size_t used = strlen(answer);
-        size_t got = b64_decode(b, l, answer + used, sizeof answer - used - 1);
-        answer[used + got] = 0;
-    } else if (strstr(json, "shell:open")) {
-        assert(strstr(json, "\"token\":\"dst_bench\"") && strstr(json, "acp-test"));
-        assert(json_get_long(p, n, "streamId", &stream));
-    }
-    return 0;
-}
-static double clock_ms(void) {
-    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
-    return 1000. * t.tv_sec + t.tv_nsec / 1e6;
-}
-#define PIPE_RUN ",\"background\":true,\"todoId\":\"todo\",\"chatMessageId\":\"msg\",\"chatBlockId\":\"acp-test\""
-static void spawn_probe(edge_t *e, int native, int deny) {
-    reset(); stream = 0; answer[0] = 0;
-    double start = clock_ms();
-    const char *agent = getenv("SPAWN_CMD") ? getenv("SPAWN_CMD") : "tfa-agent lmstudio";  // any ACP agent on PATH
-    char cmd[256], extra[512];
-    snprintf(cmd, sizeof cmd, "export TODOFORAI_API_TOKEN=dst_bench;\ntfa-acp %s", agent);
-    snprintf(extra, sizeof extra, PIPE_RUN "%s%s%s", native ? ",\"spawn\":{\"command\":\"" : "", native ? agent : "",
-             native ? "\",\"token\":\"dst_bench\"}" : "");
-    send_run(e, cmd, extra);
-    assert(g_bg && (e->sessions[0].spawn_stream != 0) == native);
-    int step = 0;
-    char frame[512];
-    while (clock_ms() - start < 3000 && !g_exit) {
-        struct pollfd fds[SHELL_MAX_STREAMS+1]; size_t n = 0;
-        shell_relay_fill_pfds(&e->shell, fds, &n, SHELL_MAX_STREAMS+1);
-        poll(fds, n, 5);
-        shell_relay_service(&e->shell, fds, 0, n);
-        service_sessions(e);
-        if (!stream) continue;
-        if (!step || (step < 3 && strchr(answer, '\n'))) {
-            int l = snprintf(frame, sizeof frame, "{\"streamId\":%ld%s}", stream, deny ? ",\"error\":\"denied\"" : "");
-            if (deny || step == 2) {
-                if (!deny) {
-                    assert(strstr(answer, "sessionId"));
-                    printf("%s %.3f\n", native ? "native" : "tfa-acp", clock_ms() - start);
-                }
-                shell_relay_on_close(&e->shell, frame, l); step = 3; continue;
-            }
-            if (!step) shell_relay_on_ready(&e->shell, frame, l);
-            else assert(strstr(answer, "protocolVersion"));
-            const char *rpc = step ? "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}\n"
-                                   : "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n";
-            char data[256]; size_t k = b64_encode((const uint8_t *)rpc, strlen(rpc), data, sizeof data);
-            l = snprintf(frame, sizeof frame, "{\"streamId\":%ld,\"b64\":\"%.*s\"}", stream, (int)k, data);
-            shell_relay_on_data(&e->shell, frame, l); answer[0] = 0; step++;
-        }
-    }
-    assert(step == 3 && g_exit && !active_sessions(e) && !shell_relay_stream_count(&e->shell));
-    assert(deny ? g_exit_code == 126 && file_has(g_out_path, "denied") : g_exit_code == 0);
-}
-#endif
-
 int main(void) {
 #ifdef _WIN32
     char home[MAX_PATH];
@@ -225,23 +160,6 @@ int main(void) {
     int fails = 0;
     edge_t *e = mk_edge();
 
-#ifndef _WIN32
-    if (getenv("SPAWN_BENCH")) {
-        e->identity_sent = 1;
-        shell_relay_init(&e->shell, pipe_frame, adb_busy_cb, shell_ready_cb, e);
-        g_policy.active = g_policy.broken = 1;
-        send_run(e, "false", PIPE_RUN ",\"spawn\":{\"command\":\"false\",\"token\":\"dst_bench\"}");
-        assert(!strcmp(g_err_code, "POLICY_DENIED") && !active_sessions(e));
-        memset(&g_policy, 0, sizeof g_policy);
-        spawn_probe(e, 1, 1);
-        for (int i = 0; i < atoi(getenv("SPAWN_BENCH")); i++) {
-            spawn_probe(e, i % 2, 0);
-            spawn_probe(e, 1 - i % 2, 0);
-        }
-        shell_relay_close_all(&e->shell);
-        goto cleanup;
-    }
-#endif
     // 1. background: settles at once, logs, exits with code + tail, cleans up.
     reset();
     send_run(e, "echo start; sleep 0.4; echo end; exit 3", ",\"background\":true");
@@ -470,7 +388,6 @@ int main(void) {
     CHECK(g_done == 1 && g_bg == 0 && g_exit == 0, "[fg] done=%d bg=%d exit=%d", g_done, g_bg, g_exit);
 
 #ifndef _WIN32
-cleanup: ;
     char cmd[600]; snprintf(cmd, sizeof cmd, "rm -rf %s", home); (void)!system(cmd);
 #endif
     fprintf(stderr, fails ? "test-bg: %d FAILED\n" : "test-bg: all passed\n", fails);
