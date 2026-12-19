@@ -120,13 +120,11 @@ typedef struct {
     char id[129];          // resourceId ('' = free)
     char secret[129];
     char token_hash[41];
-    char scoped[CDPL_MAX_SCOPED][41];   // workspace-scoped token hashes ('' = free)
-    int64_t scoped_until;  // when they lapse (0 = none held)
     int  ext;              // conns[] index of its authenticated extension, -1
 } res_t;
 
 enum { K_FREE = 0, K_EXT, K_CLI };
-enum { S_AUTH = 1, S_LIVE, S_CLOSING };
+enum { S_CHECK = 1, S_AUTH, S_LIVE, S_CLOSING };
 
 typedef struct {
     ws_fd_t fd;
@@ -134,7 +132,9 @@ typedef struct {
     int res;               // res_t index (ext: once authed; cli: its browser)
     char nonce[33];        // ext: the bnonce we sent
     char client_id[40];    // cli: "local:<hex>"
-    char token_hash[41];   // cli: hash of the token it came in on
+    char check_id[33];     // scoped client only, for the life of this socket
+    char accept[32];       // WS accept key (empty = HTTP probe)
+    char todo[65];
     int64_t deadline;      // S_AUTH: auth by; S_CLOSING: fd closed by
     uint8_t *rx; size_t rx_len, rx_cap;
     uint8_t *frag; size_t frag_len, frag_cap; int frag_op;   // fragmented message
@@ -142,7 +142,8 @@ typedef struct {
     int shut;              // S_CLOSING: our write side is shut
 } conn_t;
 
-int64_t cdpl_scoped_ttl_ms = CDPL_SCOPED_TTL_MS;
+static cdp_local_check_fn g_check;
+static void *g_backend;
 static res_t g_res[CDPL_MAX_RES];
 static conn_t g_c[CDPL_MAX_CONNS];
 static cdp_local_grant_fn g_grant;
@@ -231,6 +232,10 @@ static void conn_close(int i, uint16_t code, const char *reason) {
 // extension takes its clients with it, a client tells its extension.
 static void conn_detach(int i) {
     conn_t *c = &g_c[i];
+    if (c->check_id[0]) {
+        if (g_check) g_check(g_backend, c->check_id, NULL);
+        c->check_id[0] = 0;
+    }
     if (c->kind == K_EXT && c->res >= 0 && g_res[c->res].ext == i) {
         g_res[c->res].ext = -1;
         for (int j = 0; j < CDPL_MAX_CONNS; j++)
@@ -277,8 +282,8 @@ int cdp_local_count(int ext) {
     init_once();
     int n = 0;
     for (int i = 0; i < CDPL_MAX_CONNS; i++)
-        if (g_c[i].fd != WS_INVALID_FD && g_c[i].state != S_CLOSING
-            && (ext ? g_c[i].kind == K_EXT && g_c[i].state == S_LIVE : g_c[i].kind == K_CLI)) n++;
+        if (g_c[i].fd != WS_INVALID_FD && g_c[i].state == S_LIVE
+            && g_c[i].kind == (ext ? K_EXT : K_CLI)) n++;
     return n;
 }
 
@@ -293,44 +298,10 @@ static void res_cut(int r, uint16_t code, const char *why) {
     if (g_res[r].ext >= 0) conn_close(g_res[r].ext, code, why);   // detach closes its clients
 }
 
-static int res_accepts(const res_t *res, const char *h) {
-    if (ct_eq(res->token_hash, h, 40)) return 1;
-    for (int k = 0; k < CDPL_MAX_SCOPED; k++) if (res->scoped[k][0] && ct_eq(res->scoped[k], h, 40)) return 1;
-    return 0;
-}
-
-// Replace the scoped hashes (NULL = none): a workspace the backend no longer
-// vouches for, or stopped renewing, loses its live clients too.
-static void res_set_scoped(int r, char (*scoped)[41], int n) {
-    memset(g_res[r].scoped, 0, sizeof g_res[r].scoped);
-    if (n) memcpy(g_res[r].scoped, scoped, (size_t)n * sizeof *scoped);
-    g_res[r].scoped_until = n ? ws_monotonic_ms() + cdpl_scoped_ttl_ms : 0;
-    for (int j = 0; j < CDPL_MAX_CONNS; j++)
-        if (g_c[j].kind == K_CLI && g_c[j].res == r && !res_accepts(&g_res[r], g_c[j].token_hash))
-            conn_close(j, 4403, "device access revoked for this workspace");
-}
-
-// Lapsed leases end before anything is accepted or relayed on them, not only
-// at the next tick (a stalled loop, a machine waking up).
-static void scoped_expire(void) {
-    int64_t now = ws_monotonic_ms();
-    for (int r = 0; r < CDPL_MAX_RES; r++)
-        if (g_res[r].scoped_until && now >= g_res[r].scoped_until) res_set_scoped(r, NULL, 0);
-}
-
-int cdp_local_grant(const char *resource_id, const char *secret, const char *token_hash, const char *scoped_hashes) {
+int cdp_local_grant(const char *resource_id, const char *secret, const char *token_hash) {
     init_once();
     size_t il = strlen(resource_id), sl = strlen(secret);
     if (!safe_id(resource_id, il, 128) || sl < 32 || sl > 128 || strlen(token_hash) != 40) return -1;
-    char scoped[CDPL_MAX_SCOPED][41];
-    memset(scoped, 0, sizeof scoped);
-    int ns = 0;
-    for (const char *p = scoped_hashes ? scoped_hashes : ""; *p; ) {
-        if (ns == CDPL_MAX_SCOPED || strspn(p, "0123456789abcdef") != 40) return -1;
-        memcpy(scoped[ns++], p, 40);
-        p += 40;
-        if (*p && (*p++ != ',' || !*p)) return -1;   // one comma between hashes, none trailing
-    }
     int r = res_find(resource_id);
     if (r >= 0) {
         if (strcmp(g_res[r].secret, secret) != 0 || strcmp(g_res[r].token_hash, token_hash) != 0)
@@ -343,26 +314,29 @@ int cdp_local_grant(const char *resource_id, const char *secret, const char *tok
     snprintf(g_res[r].id, sizeof g_res[r].id, "%s", resource_id);
     snprintf(g_res[r].secret, sizeof g_res[r].secret, "%s", secret);
     snprintf(g_res[r].token_hash, sizeof g_res[r].token_hash, "%s", token_hash);
-    res_set_scoped(r, scoped, ns);
     return 0;
 }
 
 // ── accept ──
 
-// The live browser that accepts `token`; h receives the token's hash.
-static int res_for_token(const char *token, char h[41]) {
+static int res_for_token(const char *token) {
+    char h[41];
     uint8_t d[20];
     cdpl_sha1((const uint8_t *)token, strlen(token), d);
     hex(d, 20, h);
     for (int i = 0; i < CDPL_MAX_RES; i++)
-        if (g_res[i].id[0] && g_res[i].ext >= 0 && res_accepts(&g_res[i], h)) return i;
+        if (g_res[i].id[0] && g_res[i].ext >= 0 && ct_eq(g_res[i].token_hash, h, 40)) return i;
     return -1;
 }
 
-static void http_close(ws_fd_t fd, const char *status) {
+static void http_status(ws_fd_t fd, const char *status) {
     char out[160];
     int n = snprintf(out, sizeof out, "HTTP/1.1 %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", status);
     (void)!cl_send(fd, out, (size_t)n);   // tiny; the socket buffer takes it whole
+}
+
+static void http_close(ws_fd_t fd, const char *status) {
+    http_status(fd, status);
     cl_close_fd(fd);
 }
 
@@ -377,33 +351,21 @@ static void rand_hex(char *out, size_t bytes) {
     hex(b, bytes, out);
 }
 
-void cdp_local_accept(ws_fd_t fd, int ext, const char *ws_key, const char *token, const char *todo_id) {
-    init_once();
-    char th[41] = "";
-    scoped_expire();
-    int r = ext ? -1 : (token && *token ? res_for_token(token, th) : -1);
-    if (!ws_key) { http_close(fd, !ext && r >= 0 ? "200 OK" : "404 Not Found"); return; }
-    if (!ext && r < 0) { http_close(fd, "404 Not Found"); return; }
-    int i = slot();
-    if (i < 0) { http_close(fd, "503 Service Unavailable"); return; }
-    // Request/response ping-pong of small frames: Nagle + delayed ACK would add ~40 ms to each.
-    int one = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const void *)&one, sizeof one);
-
-    char key[128]; uint8_t d[20]; char acc[32];
-    snprintf(key, sizeof key, "%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11", ws_key);
-    cdpl_sha1((const uint8_t *)key, strlen(key), d);
-    b64_encode(d, 20, acc, sizeof acc);
-
+// Nothing (including the HTTP 101) is sent until the authorization finishes.
+static void admit(int i, int r) {
     conn_t *c = &g_c[i];
-    memset(c, 0, sizeof *c);
-    c->fd = fd; c->res = -1;
-    c->kind = ext ? K_EXT : K_CLI;
+    if (c->kind == K_CLI && (r < 0 || !c->accept[0])) {
+        http_status(c->fd, r < 0 ? "404 Not Found" : "200 OK");
+        conn_drop(i);
+        return;
+    }
+    c->deadline = 0;
     char head[256];
     int hn = snprintf(head, sizeof head, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
-                      "Connection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", acc);
+                      "Connection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", c->accept);
     tx_raw(c, head, (size_t)hn);
-    if (ext) {
+    if (c->fd == WS_INVALID_FD) return;
+    if (c->kind == K_EXT) {
         c->state = S_AUTH;
         c->deadline = ws_monotonic_ms() + CDPL_AUTH_MS;
         rand_hex(c->nonce, 16);
@@ -412,16 +374,67 @@ void cdp_local_accept(ws_fd_t fd, int ext, const char *ws_key, const char *token
     } else {
         c->state = S_LIVE;
         c->res = r;
-        memcpy(c->token_hash, th, sizeof th);
         char rnd[17]; rand_hex(rnd, 8);
         snprintf(c->client_id, sizeof c->client_id, "local:%s", rnd);
         char m[160];
-        int tl = todo_id ? (int)strlen(todo_id) : 0;
-        if (tl && !safe_id(todo_id, (size_t)tl, 64)) tl = 0;
-        snprintf(m, sizeof m, "open %s%s%.*s", c->client_id, tl ? " " : "", tl, tl ? todo_id : "");
+        snprintf(m, sizeof m, "open %s%s%s", c->client_id, c->todo[0] ? " " : "", c->todo);
         tx_text(&g_c[g_res[r].ext], m);
     }
     flush(c);
+}
+
+void cdp_local_accept(ws_fd_t fd, int ext, const char *ws_key, const char *token, const char *todo_id) {
+    init_once();
+    int r = !ext && token && *token ? res_for_token(token) : -1;
+    if (!ext && r >= 0 && !ws_key) { http_close(fd, "200 OK"); return; }
+    if ((ext && !ws_key) || (!ext && r < 0 && (!g_check || !token || strlen(token) != 22 ||
+            !safe_id(token, 22, 22) || strpbrk(token, ".:") || !cdp_local_count(1)))) {
+        http_close(fd, "404 Not Found"); return;
+    }
+    int i = slot();
+    if (i < 0) { http_close(fd, "503 Service Unavailable"); return; }
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const void *)&one, sizeof one);
+    conn_t *c = &g_c[i];
+    memset(c, 0, sizeof *c);
+    c->fd = fd; c->res = -1;
+    c->kind = ext ? K_EXT : K_CLI;
+    if (ws_key) {
+        char key[128]; uint8_t d[20];
+        snprintf(key, sizeof key, "%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11", ws_key);
+        cdpl_sha1((const uint8_t *)key, strlen(key), d);
+        b64_encode(d, 20, c->accept, sizeof c->accept);
+    }
+    if (todo_id && safe_id(todo_id, strlen(todo_id), 64)) strcpy(c->todo, todo_id);
+    if (ext || r >= 0) { admit(i, r); return; }
+    c->state = S_CHECK;
+    c->deadline = ws_monotonic_ms() + CDPL_AUTH_MS;
+    rand_hex(c->check_id, 16);
+    if (g_check(g_backend, c->check_id, token) != 0) admit(i, -1);
+}
+
+void cdp_local_result(const char *id, const char *resource_id, const char *token_hash) {
+    if (!id || !*id) return;
+    for (int i = 0; i < CDPL_MAX_CONNS; i++) {
+        conn_t *c = &g_c[i];
+        if (strcmp(c->check_id, id)) continue;
+        int r = resource_id ? res_find(resource_id) : -1;
+        if (r >= 0 && (g_res[r].ext < 0 || !token_hash || strcmp(g_res[r].token_hash, token_hash))) r = -1;
+        if (c->state == S_CHECK) admit(i, ws_monotonic_ms() < c->deadline ? r : -1);
+        else if (r < 0) conn_close(i, 4403, "workspace access revoked");
+        return;
+    }
+}
+
+void cdp_local_backend(cdp_local_check_fn check, void *ctx) {
+    g_check = NULL;
+    for (int i = 0; i < CDPL_MAX_CONNS; i++) {
+        if (!g_c[i].check_id[0]) continue;
+        if (g_c[i].state == S_CHECK) admit(i, -1);
+        else conn_close(i, 4403, "backend disconnected");
+    }
+    g_backend = ctx;
+    g_check = check;
 }
 
 // ── inbound ──
@@ -558,6 +571,7 @@ static int parse(int i) {
 
 static void on_readable(int i) {
     conn_t *c = &g_c[i];
+    if (c->state == S_CHECK) { conn_drop(i); return; } // EOF or data before upgrade
     for (int rounds = 0; rounds < 16 && c->fd != WS_INVALID_FD; rounds++) {
         if (c->rx_cap - c->rx_len < 65536) {
             size_t cap = c->rx_cap ? c->rx_cap * 2 : 131072;
@@ -591,7 +605,6 @@ void cdp_local_fill_pfds(struct pollfd *pfds, size_t *n, size_t cap) {
 }
 
 void cdp_local_service(const struct pollfd *pfds, size_t first, size_t n) {
-    scoped_expire();
     for (size_t k = first; k < first + n; k++) {
         if (!pfds[k].revents) continue;
         for (int i = 0; i < CDPL_MAX_CONNS; i++) {
@@ -612,7 +625,7 @@ void cdp_local_tick(void) {
         conn_t *c = &g_c[i];
         if (c->fd == WS_INVALID_FD || !c->deadline || now < c->deadline) continue;
         if (c->state == S_CLOSING) conn_drop(i);
+        else if (c->state == S_CHECK) admit(i, -1);
         else if (c->state == S_AUTH) conn_close(i, 4408, "auth timeout");
     }
-    scoped_expire();
 }

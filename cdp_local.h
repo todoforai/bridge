@@ -8,20 +8,15 @@
 //
 // Trust: the loopback port is no gate (any local process may dial it).
 //  - The backend mints a secret S per (browser, this bridge) and hands it to
-//    us over Noise (function `cdp_local` {resourceId, secret, tokenHash,
-//    scopedHashes}) and
+//    us over Noise (function `cdp_local` {resourceId, secret, tokenHash}) and
 //    to the extension over its resource socket (CDP_LOCAL). Extension and
 //    bridge prove S to each other (HMAC-SHA1 over fresh nonces), so a process
 //    squatting the port can neither drive the browser nor pose as it.
 //  - A CDP client presents the browser's cdpToken, like on the cloud path;
-//    we keep only tokenHash = hex SHA1(token) and route by it. A run inside a
-//    workspace holds a token derived from it (`s.<user>.<project>.<mac>`): the
-//    backend checks that workspace's access and names the hashes it vouches
-//    for in scopedHashes, each call replacing the list, so a revoke cuts the
-//    clients that came in on a dropped hash (4403). The list is a lease: with
-//    no call for CDPL_SCOPED_TTL_MS it lapses the same way, so a revoke we
-//    never heard of (backend unreachable) still ends. Any other token (another
-//    user's, an unlisted workspace) stays on the cloud path.
+//    we route the owner by hex SHA1(token). For compact project tokens, ask
+//    the backend over Noise on each probe and upgrade. The reply binds this
+//    request to an authenticated extension and the current owner token hash.
+//    Only approved sockets carry CDP. Revoke or Noise loss cuts them (4403).
 //    The guard only dials us when TODOFORAI_CDP_LOCAL_PORT is in its env,
 //    which a RUN gets only from the bridge holding the port (not a squatter).
 //
@@ -53,8 +48,6 @@
 #include <stdint.h>
 
 #define CDPL_MAX_CONNS   64                    // extensions + clients
-#define CDPL_MAX_SCOPED  16                    // workspace-scoped token hashes per browser
-#define CDPL_SCOPED_TTL_MS 300000              // scoped hashes lapse unless the backend repeats them
 #define CDPL_MAX_MSG     (64u * 1024 * 1024)   // one WS message (screenshots are big)
 #define CDPL_TX_MAX      (256u * 1024 * 1024)  // queued for one slow peer, then drop it
 #define CDPL_AUTH_MS     5000                  // extension: upgrade → auth
@@ -67,10 +60,12 @@ typedef int (*cdp_local_grant_fn)(const char *path, char *out, size_t cap, char 
 void cdp_local_init(cdp_local_grant_fn file_grant);
 // Backend's `cdp_local` call. Same resource again keeps its live extension
 // unless tokenHash changed (token rotated → its clients are cut). 0 / -1.
-// scoped_hashes: comma-separated hex SHA1s of the workspace-scoped tokens to
-// accept for the next CDPL_SCOPED_TTL_MS (NULL or "" = none; at most
-// CDPL_MAX_SCOPED lowercase-hex hashes).
-int  cdp_local_grant(const char *resource_id, const char *secret, const char *token_hash, const char *scoped_hashes);
+int  cdp_local_grant(const char *resource_id, const char *secret, const char *token_hash);
+// Nonblocking Noise callback: check a token, or forget the request (token NULL).
+// Clearing the callback on disconnect also invalidates pending checks.
+typedef int (*cdp_local_check_fn)(void *ctx, const char *id, const char *token);
+void cdp_local_backend(cdp_local_check_fn check, void *ctx);
+void cdp_local_result(const char *id, const char *resource_id, const char *token_hash);
 // Identity-server hook (identity_server.h): takes ownership of `fd`, a
 // non-blocking socket whose request head was already read. `ext` = the
 // /cdp-local/ext endpoint; else token/todo_id come from the /cdp-local/cdp
@@ -80,13 +75,12 @@ void cdp_local_fill_pfds(struct pollfd *pfds, size_t *n, size_t cap);
 void cdp_local_service(const struct pollfd *pfds, size_t first, size_t n);
 void cdp_local_tick(void);   // deadlines; call every loop
 // One poll() of the identity listener + mux for `ms` while the main loop is
-// not running (backend reconnect backoff): local clients keep working.
+// not running (backend reconnect backoff): owner clients keep working.
 void cdp_local_idle_serve(ws_fd_t listen_fd, const char *device_id, int ms);
 void cdp_local_close_all(void);
 int  cdp_local_count(int ext);  // live extensions (ext=1) / clients (ext=0)
 
 // Exposed for tests.
-extern int64_t cdpl_scoped_ttl_ms;   // CDPL_SCOPED_TTL_MS
 void cdpl_sha1(const uint8_t *m, size_t n, uint8_t out[20]);
 void cdpl_hmac_sha1(const uint8_t *key, size_t klen, const uint8_t *msg, size_t mlen, uint8_t out[20]);
 

@@ -948,6 +948,20 @@ static int send_json(edge_t *e, const char *s, size_t n) {
 // `GET /adb` hook (identity_server.c) asks for a relay listener.
 static int adb_send_cb(void *ctx, const char *json, size_t len) { return send_json((edge_t *)ctx, json, len); }
 
+// Both fields come from cdp_local: hex id, base64url token. Never wire-log a bearer.
+static int cdpl_check_cb(void *ctx, const char *id, const char *token) {
+    edge_t *e = ctx;
+    char msg[192];
+    int n = token
+        ? snprintf(msg, sizeof msg, "{\"type\":\"cdp_local_check\",\"requestId\":\"%s\",\"token\":\"%s\"}", id, token)
+        : snprintf(msg, sizeof msg, "{\"type\":\"cdp_local_end\",\"requestId\":\"%s\"}", id);
+    if (e->ws.closed || !e->auth_confirmed || n < 0 || (size_t)n >= sizeof msg) return -1;
+    int rc = noise_ws_send(&e->noise, &e->ws, (const uint8_t *)msg, (size_t)n);
+    noise_wipe(msg, sizeof msg);
+    if (rc != 0) fail(e, "local CDP control send failed");
+    return rc;
+}
+
 // cdp_local `grant`: the extension on this machine asks for a loopback file
 // token itself (DOM.setFileInputFiles on the local path). Same mint and device
 // policy as the backend's `file_grant` call; the extension already proved the
@@ -3531,6 +3545,13 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
             e->update_pending = 1;
         }
 
+    } else if (IS("cdp_local_result")) {
+        char id[33], rid[129], th[41]; size_t len;
+        if (json_get_str_decoded(msg, msg_len, "requestId", id, sizeof id, &len)) {
+            int ok = json_get_str_decoded(msg, msg_len, "resourceId", rid, sizeof rid, &len) &&
+                     json_get_str_decoded(msg, msg_len, "tokenHash", th, sizeof th, &len);
+            cdp_local_result(id, ok ? rid : NULL, ok ? th : NULL);
+        }
     } else if (IS("ping")) {
         // App-level keepalive over the Noise channel. The backend can't trust
         // WS-layer PONG delivery (its `ws` lib may drop pong events on long-idle
@@ -3990,10 +4011,10 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
                               token, e->identity_port, size);
             send_function_call_result(e, req, req_len, aid, aid_len, eid, eid_len, result, (size_t)rn);
         } else if (fn_len == 9 && memcmp(fn, "cdp_local", 9) == 0) {
-            // args: {resourceId, secret, tokenHash, scopedHashes?}. The backend
+            // args: {resourceId, secret, tokenHash}. The backend
             // vouches that this machine's browser extension (RESOURCE_HOST) may
             // meet us on the loopback port (cdp_local.h). Result: {port}.
-            char rid[129], sec[129], th[41], sh[CDPL_MAX_SCOPED * 41 + 1] = ""; size_t l1 = 0, l2 = 0, l3 = 0, l4 = 0;
+            char rid[129], sec[129], th[41]; size_t l1 = 0, l2 = 0, l3 = 0;
             if (e->identity_fd == WS_INVALID_FD) {
                 send_function_call_error(e, req, req_len, aid, aid_len, eid, eid_len,
                                          "cdp_local: loopback port not held by this bridge");
@@ -4002,10 +4023,7 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
             if (!args || !json_get_str_decoded(args, args_len, "resourceId", rid, sizeof rid, &l1)
                 || !json_get_str_decoded(args, args_len, "secret", sec, sizeof sec, &l2)
                 || !json_get_str_decoded(args, args_len, "tokenHash", th, sizeof th, &l3)
-                // Absent (older backend) = none; present must be a string that fits whole.
-                || (json_get_type(args, args_len, "scopedHashes") != JT_NONE
-                    && (!json_get_str_decoded(args, args_len, "scopedHashes", sh, sizeof sh, &l4) || l4 != strlen(sh)))
-                || cdp_local_grant(rid, sec, th, sh) != 0) {
+                || cdp_local_grant(rid, sec, th) != 0) {
                 noise_wipe(sec, sizeof sec);
                 send_function_call_error(e, req, req_len, aid, aid_len, eid, eid_len, "cdp_local requires args.resourceId, secret, tokenHash");
                 return 0;
@@ -4423,6 +4441,7 @@ static void on_ws_msg(uint8_t op, const uint8_t *data, size_t len, void *ctx) {
         // First app frame from the server post-auth (token push, ping, RUN…):
         // the server validated our device credentials.
         e->auth_confirmed = 1;
+        cdp_local_backend(cdpl_check_cb, e);
         if (!e->mayfly) send_task_list(e, NULL, 0);   // reconcile tasks across reconnects
         // Re-announce foreground runs: a RUN_STARTED written into the socket
         // that just died is lost, and a run that then stays silent looks to the
@@ -4672,6 +4691,7 @@ static int run(edge_t *e, const char *device_id, const char *device_secret,
         // (or the watchdog PING above).
         if (ws_want_write(&e->ws) && ws_io_out(&e->ws) < 0) { fail(e, "%s", e->ws.err); break; }
     }
+    cdp_local_backend(NULL, NULL);
     free(pfds);
     // No backend ⇒ nobody can see or Stop the task: don't hold the machine
     // awake through an outage. The next connected tick re-takes it if needed.
