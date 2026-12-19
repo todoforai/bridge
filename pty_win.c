@@ -53,9 +53,8 @@ static int canonical_shell_path(char *buf, size_t cap) {
 // Move-Item -Force). Failure is silent here — the resolver keeps returning
 // cmd.exe and RUN keeps failing fast with a self-diagnosing error.
 static void provision_shell_async(void) {
-    static int started = 0;
-    if (started) return;
-    started = 1;
+    static LONG started;
+    if (InterlockedExchange(&started, 1)) return;
 
     char dest[MAX_PATH];
     if (canonical_shell_path(dest, sizeof dest) != 0) return;
@@ -145,7 +144,7 @@ static int is_orphan_git_shim(const char *path) {
 // Public (identity.c reports it; main.c RUN pre-checks it) so the shell the
 // backend/agent sees is the shell that actually spawns — never a guess.
 const char *bridge_pty_resolve_shell(const char *shell) {
-    static char buf[MAX_PATH];
+    static _Thread_local char buf[MAX_PATH];
     // Same PATH for every caller (identity, RUN pre-check, spawn): the
     // managed-tools dirs are prepended before the PATH probe below, exactly
     // as spawn does. Idempotent, so spawn's own call becomes a no-op.

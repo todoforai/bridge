@@ -12,6 +12,8 @@
 #include <time.h>
 #ifdef _WIN32
 #  include <windows.h>
+#else
+#  include <pthread.h>
 #endif
 
 // Split-quoted so an echoing console (ConPTY/cmd) can't match its own input.
@@ -37,19 +39,37 @@ typedef struct {
 } spare_t;
 
 static spare_t     g_spares[PTY_POOL_MAX];
-static int         g_target = -1;          // -1 = init not run, 0 off
+static int         g_target;
 static const char *g_shell;
 static char        g_init[BRIDGE_PTY_INIT_CAP + sizeof MARKER_CMD];
 static size_t      g_init_len;
 
-static void sleep_ms(int ms) {
+// Only handoff and accounting hold the lock. Never spawn or close under it.
+static int stopping;
 #ifdef _WIN32
-    Sleep((DWORD)ms);
+static HANDLE worker;
+static SRWLOCK mu = SRWLOCK_INIT;
+static CONDITION_VARIABLE wake = CONDITION_VARIABLE_INIT;
+#define LOCK() AcquireSRWLockExclusive(&mu)
+#define UNLOCK() ReleaseSRWLockExclusive(&mu)
+#define SIGNAL() WakeConditionVariable(&wake)
+#define WAIT(ms) SleepConditionVariableSRW(&wake, &mu, (ms), 0)
 #else
-    struct timespec ts = { 0, (long)ms * 1000000L };
-    nanosleep(&ts, NULL);
-#endif
+static pthread_t worker;
+static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t wake = PTHREAD_COND_INITIALIZER;
+#define LOCK() pthread_mutex_lock(&mu)
+#define UNLOCK() pthread_mutex_unlock(&mu)
+#define SIGNAL() pthread_cond_signal(&wake)
+static void WAIT(int ms) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += ms * 1000000L;
+    ts.tv_sec += ts.tv_nsec / 1000000000L;
+    ts.tv_nsec %= 1000000000L;
+    pthread_cond_timedwait(&wake, &mu, &ts);
 }
+#endif
 
 static int64_t pool_now_ms(void) {
 #ifdef _WIN32
@@ -61,52 +81,18 @@ static int64_t pool_now_ms(void) {
 #endif
 }
 
-static int  spare_spawn(spare_t *sp, int64_t now);
-static void spare_poll_ready(spare_t *sp);
-static void spare_drop(spare_t *sp);
-
-void pty_pool_init(const char *shell, const char *init, size_t init_len) {
-    g_shell = shell;
-    if (init_len > sizeof g_init - sizeof MARKER_CMD) { g_target = 0; return; }
-    memcpy(g_init, init, init_len);
-    memcpy(g_init + init_len, MARKER_CMD, sizeof MARKER_CMD - 1);
-    g_init_len = init_len + sizeof MARKER_CMD - 1;
-    memset(g_spares, 0, sizeof g_spares);
-
-    const char *env = getenv("BRIDGE_SPARES");
-    if (env && *env) {
-        long n = strtol(env, NULL, 10);
-        g_target = n < 0 ? 0 : n > PTY_POOL_MAX ? PTY_POOL_MAX : (int)n;
-        fprintf(stderr, "pty pool: BRIDGE_SPARES=%d\n", g_target);
-        return;
-    }
-
-    // Probe: one synchronous spawn, timed to the readiness marker. Done here
-    // (startup, before the socket) rather than in the loop, whose 50 ms tick
-    // would swamp a 1 ms spawn. The probe shell becomes the first spare.
-    int64_t t0 = pool_now_ms();
-    spare_t *sp = &g_spares[0];
-    if (spare_spawn(sp, t0) != 0) { g_target = 0; return; }
-    while (!sp->ready && pool_now_ms() - t0 < PTY_POOL_PROBE_CAP_MS) {
-        spare_poll_ready(sp);
-        if (!sp->ready) sleep_ms(1);
-    }
-    int64_t cost = pool_now_ms() - t0;
-    g_target = sp->ready && cost > PTY_POOL_THRESHOLD_MS ? PTY_POOL_MAX : 0;
-    fprintf(stderr, "pty pool: cold spawn %lld ms -> %s\n", (long long)cost, g_target ? "enabled" : "off");
-    if (!g_target) spare_drop(sp);
-}
-
 int pty_pool_target(void)      { return g_target; }
 int pty_pool_ready_count(void) {
     int n = 0;
+    LOCK();
     for (int i = 0; i < PTY_POOL_MAX; i++) n += g_spares[i].live && g_spares[i].ready;
+    UNLOCK();
     return n;
 }
 
 static void spare_drop(spare_t *sp) {
     if (sp->live) {
-        bridge_pty_signal(&sp->pty, 9 /*SIGKILL*/);
+        if (sp->pty.alive) bridge_pty_signal(&sp->pty, 9 /*SIGKILL*/);
         bridge_pty_close(&sp->pty);
     }
     memset(sp, 0, sizeof *sp);
@@ -127,7 +113,7 @@ static int spare_spawn(spare_t *sp, int64_t now) {
 // Read pending bytes, looking for the marker. Keeps only a tail so a chatty
 // shell profile can't overflow; the marker itself is short.
 static void spare_poll_ready(spare_t *sp) {
-    for (;;) {
+    for (int reads = 0; reads < 16; reads++) {
         if (sp->rlen > sizeof sp->rbuf / 2) {
             size_t keep = sizeof MARKER;
             memmove(sp->rbuf, sp->rbuf + sp->rlen - keep, keep);
@@ -142,58 +128,119 @@ static void spare_poll_ready(spare_t *sp) {
             // Drain the marker's trailing newline so the adopting RUN's
             // begin-drain sees only its own bytes.
             char sink[64];
-            while (bridge_pty_read(&sp->pty, sink, sizeof sink) > 0) {}
+            (void)bridge_pty_read(&sp->pty, sink, sizeof sink);
             return;
         }
     }
 }
 
 int pty_pool_take(bridge_pty_t *out) {
-    if (g_target <= 0) return 0;
-    for (int i = 0; i < PTY_POOL_MAX; i++) {
+    if (!g_target) return 0;
+    LOCK();
+    for (int i = 0; i < g_target; i++) {
         spare_t *sp = &g_spares[i];
-        if (!sp->live || !sp->ready) continue;
+        if (!sp->ready) continue;
         int code;
-        if (bridge_pty_reap(&sp->pty, &code)) { spare_drop(sp); continue; }  // died at the prompt
+        if (bridge_pty_reap(&sp->pty, &code)) {
+            sp->ready = 0; // worker cleans up the dead shell
+            SIGNAL();
+            continue;
+        }
         *out = sp->pty;
         memset(sp, 0, sizeof *sp);
+        SIGNAL();
+        UNLOCK();
         return 1;
     }
+    UNLOCK();
     return 0;
 }
 
-void pty_pool_service(int64_t now) {
-    if (g_target <= 0) return;
-    if (now == 0) now = pool_now_ms();
-
-    int live = 0;
-    for (int i = 0; i < PTY_POOL_MAX; i++) {
-        spare_t *sp = &g_spares[i];
-        if (!sp->live) continue;
-        int code;
-        if (bridge_pty_reap(&sp->pty, &code) || now - sp->spawned_ms > PTY_POOL_MAX_AGE_MS) {
-            spare_drop(sp);
-            continue;
+#ifdef _WIN32
+static DWORD WINAPI refill(void *unused) {
+#else
+static void *refill(void *unused) {
+#endif
+    (void)unused;
+    int64_t retry = 0;
+    LOCK();
+    while (!stopping) {
+        int64_t now = pool_now_ms();
+        int pending = 0;
+        for (int i = 0; i < g_target && !stopping; i++) {
+            spare_t *sp = &g_spares[i];
+            int code;
+            if (sp->live && (!sp->pty.alive || bridge_pty_reap(&sp->pty, &code) ||
+                now - sp->spawned_ms > (sp->ready ? PTY_POOL_MAX_AGE_MS : 30000))) {
+                if (!sp->ready) retry = now + 1000;
+                spare_t old = *sp;
+                memset(sp, 0, sizeof *sp);
+                UNLOCK();
+                spare_drop(&old);
+                LOCK();
+            }
+            if (sp->ready || stopping) continue;
+            // Unpublished slots belong exclusively to this worker. Spawn
+            // into a local so take() can keep scanning while forkpty runs.
+            if (!sp->live && now >= retry) {
+                spare_t fresh;
+                UNLOCK();
+                int rc = spare_spawn(&fresh, now);
+                LOCK();
+                if (!rc) *sp = fresh;
+                else retry = pool_now_ms() + 1000;
+            }
+            if (sp->live) spare_poll_ready(sp);
+            if (!sp->ready) pending = 1;
         }
-        if (!sp->ready) spare_poll_ready(sp);
-        live++;
+        if (stopping) break;
+        // Recheck holes: take() may have signalled while we were spawning.
+        int hole = 0;
+        for (int i = 0; i < g_target; i++) if (!g_spares[i].live) hole = 1;
+        if (hole && pool_now_ms() >= retry) continue;
+        WAIT(pending && !hole ? 1 : 1000);
     }
+    UNLOCK();
+    return 0;
+}
 
-    if (live >= g_target) return;
-    for (int i = 0; i < PTY_POOL_MAX; i++) {
-        if (g_spares[i].live) continue;
-        if (spare_spawn(&g_spares[i], now) != 0) {
-            // Spawn failure (fd/pty exhaustion): back off, the next tick
-            // retries. Don't turn the pool off — a RUN's cold spawn will
-            // report the real error to the agent.
-            fprintf(stderr, "pty pool: spare spawn failed\n");
-        }
-        return;   // one per tick: spread the exec cost, never burst
-    }
+void pty_pool_init(const char *shell, const char *init, size_t init_len) {
+    if (init_len > BRIDGE_PTY_INIT_CAP) return;
+    const char *env = getenv("BRIDGE_SPARES");
+    long n = env && *env ? strtol(env, NULL, 10) : PTY_POOL_MAX;
+    if (n <= 0) return;
+    g_target = n > PTY_POOL_MAX ? PTY_POOL_MAX : (int)n;
+    g_shell = shell;
+    memcpy(g_init, init, init_len);
+    memcpy(g_init + init_len, MARKER_CMD, sizeof MARKER_CMD - 1);
+    g_init_len = init_len + sizeof MARKER_CMD - 1;
+    stopping = 0;
+#ifdef _WIN32
+    // Initialise the shared tools PATH before concurrent shell resolution.
+    (void)bridge_pty_resolve_shell(shell);
+    worker = CreateThread(NULL, 0, refill, NULL, 0, NULL);
+    if (worker) return;
+#else
+    if (!pthread_create(&worker, NULL, refill, NULL)) return;
+#endif
+    fprintf(stderr, "pty pool: worker unavailable, using cold shells\n");
+    g_target = 0;
 }
 
 void pty_pool_shutdown(void) {
-    for (int i = 0; i < PTY_POOL_MAX; i++) spare_drop(&g_spares[i]);
+    if (!g_target) return;
+    LOCK();
+    stopping = 1;
+    SIGNAL();
+    UNLOCK();
+#ifdef _WIN32
+    WaitForSingleObject(worker, INFINITE);
+    CloseHandle(worker);
+#else
+    pthread_join(worker, NULL);
+#endif
+    for (int i = 0; i < g_target; i++) spare_drop(&g_spares[i]);
+    g_target = 0;
 }
 
 size_t pty_pool_cd_prefix(const char *cwd, char *out, size_t cap) {

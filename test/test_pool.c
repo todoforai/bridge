@@ -79,7 +79,6 @@ static int pump_until(edge_t *e, int (*pred)(edge_t *), int ms) {
         struct pollfd pfd = { .fd = -1 };
         poll(&pfd, 0, 5);
         service_sessions(e);
-        pty_pool_service(monotonic_ms());
     }
     return pred(e);
 }
@@ -106,18 +105,32 @@ static edge_t *mk_edge(void) {
                               else { fprintf(stderr, "ok: " __VA_ARGS__); fputc('\n', stderr); } } while (0)
 
 int main(void) {
-    g_max_sessions = 8;
+    g_max_sessions = 16;
     int fails = 0;
-    setenv("BRIDGE_SPARES", "2", 1);
-    {
-        char init_line[BRIDGE_PTY_INIT_CAP];
-        size_t in_n = build_init_line(init_line, sizeof init_line);
-        pty_pool_init(DEFAULT_SHELL, init_line, in_n);
-    }
     edge_t *e = mk_edge();
     int base_children = child_count();
-
-    // Pool fills to target, one spawn per tick.
+    char init_line[BRIDGE_PTY_INIT_CAP];
+    size_t in_n = build_init_line(init_line, sizeof init_line);
+    unsetenv("BRIDGE_SPARES");
+    pty_pool_init(DEFAULT_SHELL, init_line, in_n);
+    CHECK(pty_pool_target() == 12 && pump_until(e, pool_full, 5000), "default: 12 ready");
+    for (int i = 0; i < 13; i++) send_run(e, "read token; echo finished", "/tmp");
+    CHECK(active_sessions(e) == 13, "13 simultaneous sessions without queuing");
+    CHECK(pump_until(e, pool_full, 5000) && active_sessions(e) == 13, "refilled while RUNs still live");
+    for (int i = 0; i < 13; i++) {
+        session_t *s = &e->sessions[i];
+        assert(s->active && s->one_shot);
+        for (int j = 0; j < i; j++) assert(strcmp(e->sessions[j].session_id, s->session_id));
+        assert(bridge_pty_write_all(&s->pty, "ok\n", 3) == 0);
+    }
+    CHECK(pump_until(e, no_active, 5000) && g_step_done == 13, "all 13 one-shots torn down");
+    g_step_done = 0;
+    pty_pool_shutdown();
+    setenv("BRIDGE_SPARES", "0", 1);
+    pty_pool_init(DEFAULT_SHELL, init_line, in_n);
+    CHECK(!pty_pool_target() && !pty_pool_ready_count(), "disabled by override");
+    setenv("BRIDGE_SPARES", "2", 1);
+    pty_pool_init(DEFAULT_SHELL, init_line, in_n);
     CHECK(pump_until(e, pool_full, 3000) && pty_pool_ready_count() == 2, "pool filled to 2 (ready=%d)", pty_pool_ready_count());
     CHECK(child_count() == base_children + 2, "2 spare shells alive (children=%d base=%d)", child_count(), base_children);
 
@@ -131,7 +144,6 @@ int main(void) {
     CHECK(pump_until(e, no_active, 5000) && g_step_done == 1, "adopted run finished (done=%d)", g_step_done);
     CHECK(strstr(g_out, dir) != NULL, "adopted run pwd == cwd (out=%.*s)", (int)g_out_len, g_out);
     CHECK(g_last_code == 7, "adopted run exit code 7 (got %d)", g_last_code);
-    CHECK(pty_pool_ready_count() <= 1, "one spare consumed (ready=%d)", pty_pool_ready_count());
 
     // Refill.
     CHECK(pump_until(e, pool_full, 3000), "pool refilled (ready=%d)", pty_pool_ready_count());
@@ -168,7 +180,7 @@ int main(void) {
                  (int)getpid(), (int)getpid(), (int)getpid());
         (void)system(cmd);
         int64_t t = monotonic_ms();
-        while (monotonic_ms() - t < 200) { struct pollfd p = { .fd = -1 }; poll(&p, 0, 5); pty_pool_service(monotonic_ms()); }
+        while (monotonic_ms() - t < 200) { struct pollfd p = { .fd = -1 }; poll(&p, 0, 5); }
         CHECK(pump_until(e, pool_full, 3000), "pool recovered after spares were killed (ready=%d)", pty_pool_ready_count());
         g_step_done = 0;
         send_run(e, "echo alive", "/tmp");

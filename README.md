@@ -256,6 +256,11 @@ GNU/BSD/macOS userspace; no extra installation needed.
 
 ## Notes
 
+- The bridge keeps 12 single-use PTYs ready by default. Set `BRIDGE_SPARES`
+  to 0–12 before startup (0 disables prewarming). A background worker refills
+  the pool; an empty pool starts a fresh shell immediately. Only an explicit
+  `sessionId` can address an existing session.
+
 - POSIX agent commands use `/bin/bash`, then `/usr/bin/bash`, falling back to
   `/bin/sh` if neither is executable. Set `BRIDGE_SHELL` to an absolute path
   to a compatible shell (e.g. `/bin/sh`) before starting the bridge to override.
