@@ -383,6 +383,7 @@ typedef struct {
     // Stream id of the local client that started this session (shell_relay.h `run`); 0 = the backend.
     // Every frame about the session goes to it, and the session ends with it.
     uint32_t local;
+    char run_token[80];
     char run_block_id[BLOCK_ID_CAP + 1];
     size_t run_block_id_len;
     int64_t deadline_ms;                 // 0 = no deadline
@@ -641,6 +642,7 @@ typedef struct {
     // Local `run` clients (shell_relay.h): how many are connected, and the one whose frame is being handled.
     int local_open;
     uint32_t local_now;
+    const char *local_token;
 
     // Bridge's HTTP API URL, exported as TODOFORAI_API_URL so child CLIs
     // route to the SAME backend that minted the token.
@@ -1161,18 +1163,25 @@ static void emit_output_frame(edge_t *e, session_t *s,
 // against a leak the drain already prevents. Not worth it: this layer exists
 // to make the *common* leak shapes (a whole echoed wrapper line, an `env`
 // dump) non-credential-bearing, not as the primary control.
-static void redact_token(edge_t *e, uint8_t *data, size_t len) {
-    size_t tlen = strlen(e->subagent_token);
+static void redact_one(const char *token, uint8_t *data, size_t len) {
+    size_t tlen = strlen(token);
     if (tlen == 0 || len < tlen) return;
     uint8_t *p = data, *end = data + len;
     while ((size_t)(end - p) >= tlen) {
-        uint8_t *hit = memmem(p, (size_t)(end - p), e->subagent_token, tlen);
+        uint8_t *hit = memmem(p, (size_t)(end - p), token, tlen);
         if (!hit) return;
         // Keep the `dst_` prefix so a reader can tell what was removed.
         size_t keep = tlen > 4 ? 4 : 0;
         memset(hit + keep, '*', tlen - keep);
         p = hit + tlen;
     }
+}
+
+static void redact_token(edge_t *e, uint8_t *data, size_t len) {
+    redact_one(e->subagent_token, data, len);
+    if (len < 68 || !e->sessions || !memmem(data, len, "dst_", 4)) return;
+    for (int i = 0; i < g_max_sessions; i++)
+        if (e->sessions[i].active) redact_one(e->sessions[i].run_token, data, len);
 }
 
 // Ship whatever is queued for this session now. No-op when nothing is pending.
@@ -1584,10 +1593,22 @@ static void park_step(edge_t *e, session_t *s, int password_prompt, const char *
     fprintf(stderr, "RUN parked (%s): %s\n", reason, s->run_block_id);
 }
 
+// BridgeHandler prefixes owner TODO runs with this exact export. Shared runs
+// carry an additional actor assignment and are not eligible for local RUN.
+static void owner_run_token(char out[80], const char *cmd) {
+    static const char prefix[] = "export TODOFORAI_API_TOKEN=dst_";
+    out[0] = 0;
+    if (strncmp(cmd, prefix, sizeof prefix - 1)) return;
+    const char *hex = cmd + sizeof prefix - 1;
+    if (strspn(hex, "0123456789abcdef") != 64 || strncmp(hex + 64, ";\n", 2)) return;
+    memcpy(out, hex - 4, 68); out[68] = 0;
+}
+
 // Reset per-step state. Trailing PTY bytes still emit OUTPUT (no blockId).
 // One-shot sessions tear down here (parked or not); agent-owned sessions
 // (RUN carried a sessionId) survive.
 static void run_finish(session_t *s) {
+    s->run_token[0] = 0;
     if (s->bg) bg_task_close(&s->bgt);   // TASK_EXIT (if any) already sent
     bg_pre_free(s);
     s->bg = 0; s->bg_on_park = 0; s->bg_awaiting = 0; s->bg_killed = 0; s->bg_kill_at_ms = 0;
@@ -3169,6 +3190,8 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
         if (timeout_ms > 365LL * 24 * 60 * 60 * 1000) timeout_ms = 365LL * 24 * 60 * 60 * 1000;
         s->deadline_ms = timeout_ms > 0 ? monotonic_ms() + timeout_ms : 0;
 
+        if (e->local_token) strcpy(s->run_token, e->local_token);
+        else owner_run_token(s->run_token, cmd);
         // Resolve this RUN's output policy from `output` (safe|wide|full|raw).
         // Absent ⇒ "safe". The bridge owns head/tail cut + line cap from here;
         // the backend just concatenates the OUTPUT frames we emit.
@@ -3362,13 +3385,13 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
                 "echo __BRIDGE_^%s\r\n%.*s\r\necho __BRIDGE_^%s:%%ERRORLEVEL%%:\r\n",
                 s->begin_sentinel + 9 /* skip "__BRIDGE_" */,
                 (int)cmd_len, cmd, s->sentinel + 9);
-        } else if (e->subagent_token[0]) {
+        } else if (s->run_token[0] || e->subagent_token[0]) {
             wn = snprintf(wrapped, wrapped_cap,
                 "%sprintf '\\n__BRIDGE_''%s\\n'; "
                 "export TODOFORAI_API_TOKEN=%s TODOFORAI_API_URL=%s%s%s%s%s%s%s; " SUDO_ASKPASS_FN "%strap : INT; " RUN_BODY_FMT "; __RC=$?; printf '\\n%s:%%d:\\n' \"$__RC\"\n",
                 cdpre,
                 s->begin_sentinel + 9 /* skip "__BRIDGE_" */,
-                e->subagent_token, e->api_url,
+                s->run_token[0] ? s->run_token : e->subagent_token, e->api_url,
                 s->agent_settings_id[0] ? " TODOFORAI_AGENT_SETTINGS_ID=" : "",
                 s->agent_settings_id[0] ? s->agent_settings_id : "",
                 idenv,
@@ -4370,11 +4393,22 @@ static void service_sessions_linked(edge_t *e) {
 // shell_relay.h `run`: a local agent (tfa-agent) runs its own commands through the RUN path above, with the frames
 // going down its socket instead of to the backend. Only a process started from one of this bridge's shells has the
 // token. One-shot foreground runs only: nothing here outlives the connection.
+static int live_run_token(edge_t *e, const char *token) {
+    if (!*token) return 0;
+    if (!strcmp(token, e->subagent_token)) return 1;
+    for (int i = 0; i < g_max_sessions; i++) {
+        session_t *s = &e->sessions[i];
+        if (s->active && !s->local && s->state == SESS_RUNNING && !strcmp(token, s->run_token)) return 1;
+    }
+    return 0;
+}
+
 static int local_run_cb(void *ctx, uint32_t id, int ev, const char *p, size_t n) {
     edge_t *e = ctx;
     if (ev == SHELL_LOCAL_OPEN) {
-        size_t tl = strlen(e->subagent_token);
-        if (!tl || n != tl || memcmp(p, e->subagent_token, tl) != 0) return 0;
+        if (n >= sizeof e->subagent_token || !live_run_token(e, p)) return 0;
+        for (int i = 0; i < SHELL_MAX_STREAMS; i++)
+            if (e->shell.streams[i].id == id) strcpy(e->shell.streams[i].run_token, p);
         e->local_open++;
         return 1;
     }
@@ -4397,11 +4431,16 @@ static int local_run_cb(void *ctx, uint32_t id, int ev, const char *p, size_t n)
     }
     const char *type = NULL, *v = NULL; size_t tl = 0, vl = 0; int flag = 0;
     e->local_now = id;
-    if (!json_get_str(p, n, "type", &type, &tl) || tl != 3 || memcmp(type, "run", 3) != 0 ||
+    for (int i = 0; i < SHELL_MAX_STREAMS; i++)
+        if (e->shell.streams[i].id == id) e->local_token = e->shell.streams[i].run_token;
+    if (!e->local_token || !live_run_token(e, e->local_token))
+        send_error(e, NULL, 0, NULL, 0, "EXPIRED", "the parent run ended");
+    else if (!json_get_str(p, n, "type", &type, &tl) || tl != 3 || memcmp(type, "run", 3) != 0 ||
         json_get_str(p, n, "sessionId", &v, &vl) || json_get_bool(p, n, "detached", &flag) ||
         json_get_bool(p, n, "background", &flag) || json_get_bool(p, n, "backgroundOnPark", &flag))
         send_error(e, NULL, 0, NULL, 0, "UNSUPPORTED", "a local client sends plain one-shot `run` frames only");
     else handle_command(e, p, n);
+    e->local_token = NULL;
     e->local_now = 0;
     return 1;
 }

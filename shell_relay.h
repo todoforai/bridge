@@ -79,6 +79,7 @@ typedef struct {
     int local;             // kind == "run": frames to and from this daemon's own RUN path
     int pipe;              // kind == "pipe": a fetch with no size; once READY, bytes flow both ways until either side closes
     int replied;           // the error line is out; only the client's EOF is awaited
+    char run_token[80]; // authenticated local RUN, cleared with the stream
     char hdr[SHELL_HDR_CAP];
     size_t hdr_len;
     char err[200];         // backend's early rejection, replied after EOF

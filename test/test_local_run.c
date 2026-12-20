@@ -173,6 +173,22 @@ int main(int argc, char **argv) {
     close(fd);
     idle(e, 50);
 
+    // A real backend TODO wrapper. The local child keeps the scoped token, never the owner's.
+    const char *scoped = "dst_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const char *parent = "{\"type\":\"run\",\"blockId\":\"parent\",\"cmdB64\":\"ZXhwb3J0IFRPRE9GT1JBSV9BUElfVE9LRU49ZHN0X2FhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE7CnNsZWVwIDE=\"}";
+    handle_command(e, parent, strlen(parent));
+    fd = dial(e, scoped);
+    ask(fd, "test ${TODOFORAI_API_TOKEN#dst_a} != $TODOFORAI_API_TOKEN && echo scoped; echo $TODOFORAI_API_TOKEN", "");
+    CHECK(until(e, fd, "step_done", 3000) && !strncmp(g_out,"scoped\r\n",8) && !strstr(g_out,scoped), "[scoped] child auth/redaction");
+    idle(e, 1200);
+    g_in_len = 0; g_in[0] = 0;
+    ask(fd, "echo expired", "");
+    CHECK(until(e,fd,"error",2000) && strstr(g_in,"EXPIRED"),"[expired] %s",g_in);
+    close(fd);
+    char scratch[80];
+    owner_run_token(scratch,"export TODOFORAI_API_TOKEN=dst_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa TODOFORAI_USER_ID='actor';\ntrue");
+    CHECK(!*scratch && !live_run_token(e,scoped),"[shared or expired]");
+
     printf(fails ? "FAILED: %d\n" : "local run: ok\n", fails);
     return fails != 0;
 }
