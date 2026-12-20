@@ -432,6 +432,28 @@ int bridge_identity_json(char *out, size_t out_cap, int top_level) {
     if (id.cores[0])      KV("cores",      id.cores);
     if (id.screen[0])     KV("screen",     id.screen);
     if (id.gpu[0])        KV("gpu",        id.gpu);
+#ifdef __linux__
+    // Keep the display GPU intact for locality matching on hybrid laptops.
+    if (access("/usr/bin/nvidia-smi", X_OK) == 0) {
+        FILE *g = popen("/usr/bin/timeout 2 /usr/bin/nvidia-smi --query-gpu=memory.total,name --format=csv,noheader,nounits 2>/dev/null", "r");
+        if (g) {
+            char line[256], name[128], best[128], mib[16];
+            unsigned total = 0, size;
+            while (fgets(line, sizeof line, g)) {
+                if (sscanf(line, "%u, %127[^\r\n]", &size, name) == 2 && size > total) {
+                    total = size;
+                    snprintf(best, sizeof best, "%s", name);
+                }
+            }
+            pclose(g);
+            if (total) {
+                snprintf(mib, sizeof mib, "%u", total);
+                KV("computeGpu", best);
+                KV("vramMiB", mib);
+            }
+        }
+    }
+#endif
     // Capability: RUN understands background/backgroundOnPark (bg_task.h).
     // Older bridges ignore the fields and run in the foreground.
     if (json_emit_raw(out, out_cap, &u, ",\"backgroundTasks\":true", 23) < 0) return -1;
