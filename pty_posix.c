@@ -16,7 +16,9 @@
 #include <unistd.h>
 #include <poll.h>
 #include <pthread.h>
-#include <sys/syscall.h>
+#if defined(__linux__)
+#  include <sys/syscall.h>
+#endif
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 
@@ -134,7 +136,8 @@ int bridge_pty_spawn(bridge_pty_t *p, const char *shell, const char *cwd, int no
         if (syscall(SYS_close_range, 3, ~0U, 0) != 0)
 #endif
         {
-            int limit = getdtablesize();
+            long limit = sysconf(_SC_OPEN_MAX);
+            if (limit < 0) _exit(1);  // never launch a shell with inherited sockets
             for (int fd = 3; fd < limit; fd++) close(fd);
         }
         // SIG_IGN dispositions survive exec. A bridge launched by nohup / a
