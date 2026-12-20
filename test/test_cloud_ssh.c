@@ -188,6 +188,7 @@ static void test_render(void) {
     const char *must[] = {
         "Host tfa-cloud\n", "  HostName h.example\n", "  Port 2222\n", "  User root\n",
         "  IdentityFile \"/home/u/.ssh/tfa_cloud\"\n", "  IdentitiesOnly yes\n", "  IdentityAgent none\n",
+        "  SendEnv TODOFORAI_TODO_ID TODOFORAI_PROJECT_ID\n",
         "  UserKnownHostsFile \"/home/u/.ssh/tfa_cloud_known_hosts\"\n",
         "  HostKeyAlias tfa-cloud-0f8fad5b-d9cb-469f-a165-70867728950e\n",
         "  StrictHostKeyChecking yes\n", "  ForwardAgent no\n", "  ForwardX11 no\n",

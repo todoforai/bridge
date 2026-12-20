@@ -186,6 +186,7 @@ int cloud_ssh_render_config(const char *dir, const cloud_ssh_cfg_t *c, int known
         "  User root\n"
         "  IdentityFile \"%s/tfa_cloud\"\n"
         "  IdentitiesOnly yes\n"
+        "  SendEnv TODOFORAI_TODO_ID TODOFORAI_PROJECT_ID\n"
         "  IdentityAgent none\n"
         "  PubkeyAuthentication yes\n"
         "  PasswordAuthentication no\n"
