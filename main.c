@@ -622,6 +622,9 @@ typedef struct {
     // driving. Checked each loop tick; 0 = not tracked (Windows, hand-run).
     long mayfly_parent_pid;
     char mayfly_todo_id[40];     // the todo this session is scoped to (CLI-minted)
+    // This process's lease on the slot, re-sent on every reconnect: the backend keeps
+    // in-flight runs across a reconnect only for the same lease (a restart is a new one).
+    char mayfly_lease[33];
     char mayfly_workspace[1024]; // absolute cwd at startup — the task's workspace root
     int done;
     int rc;
@@ -4469,7 +4472,8 @@ static void on_ws_msg(uint8_t op, const uint8_t *data, size_t len, void *ctx) {
             (e->mayfly &&
              (jfield_raw(auth, sizeof auth, &u, "mayfly", "true", 1) < 0 ||
               jfield_str(auth, sizeof auth, &u, "todoId", e->mayfly_todo_id, -1, 1) < 0 ||
-              jfield_str(auth, sizeof auth, &u, "workspacePath", e->mayfly_workspace, -1, 1) < 0)) ||
+              jfield_str(auth, sizeof auth, &u, "workspacePath", e->mayfly_workspace, -1, 1) < 0 ||
+              jfield_str(auth, sizeof auth, &u, "mayflyLease", e->mayfly_lease, -1, 1) < 0)) ||
             json_emit_raw(auth, sizeof auth, &u, "}", 1) < 0) { fail(e, "failed to build auth frame"); return; }
         if (send_json(e, auth, u) != 0) { fail(e, "failed to send auth frame"); return; }
         e->auth_sent_ms = monotonic_ms();
@@ -5368,6 +5372,9 @@ int bridge_main(int argc, char **argv) {
             return 1;
         }
         e->mayfly = 1;
+        uint8_t lease[16];
+        if (noise_random(lease, sizeof lease) != 0) { fprintf(stderr, "error: no randomness for the mayfly lease.\n"); free(e->sessions); free(e); return 1; }
+        for (size_t i = 0; i < sizeof lease; i++) snprintf(e->mayfly_lease + 2 * i, 3, "%02x", lease[i]);
 #ifndef _WIN32
         // Only when actually spawned by something (a hand-run bridge from a
         // shell would otherwise die with the shell — that's the same contract).
