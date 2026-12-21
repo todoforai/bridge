@@ -622,8 +622,7 @@ typedef struct {
     // driving. Checked each loop tick; 0 = not tracked (Windows, hand-run).
     long mayfly_parent_pid;
     char mayfly_todo_id[40];     // the todo this session is scoped to (CLI-minted)
-    // This process's lease on the slot, re-sent on every reconnect: the backend keeps
-    // in-flight runs across a reconnect only for the same lease (a restart is a new one).
+    // Stable across reconnects; a new process generates a new lease.
     char mayfly_lease[33];
     char mayfly_workspace[1024]; // absolute cwd at startup — the task's workspace root
     int done;

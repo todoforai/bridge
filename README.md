@@ -331,8 +331,7 @@ todoforai-bridge config keep-awake on    # or off; `config` shows the state
 
 Overrides are stored in
 `<config dir>/config.json` (`{"keep_awake": false}`, next to `credentials.json`).
-The backend may write this file (the UI toggle), so it never holds anything
-security-relevant — that is `policy.json`'s job.
+The backend can update this file. Keep security settings in `policy.json`.
 
 | OS | Mechanism |
 |----|-----------|
