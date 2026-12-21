@@ -1,5 +1,5 @@
 // Keep-awake: while a task runs, stop the OS from going to sleep on idle.
-// Opt-in (`keep_awake` in <config dir>/config.json, default off). Only system
+// Opt-out (`keep_awake` in <config dir>/config.json, default on). Only system
 // sleep is held — display sleep and screen lock are never touched — and the
 // hold is dropped KEEP_AWAKE_GRACE_MS after the last task ends.
 //
@@ -25,7 +25,7 @@
 typedef struct { int64_t last_busy_ms; int held; } keep_awake_timer_t;
 int keep_awake_want(keep_awake_timer_t *t, int enabled, int busy, int64_t now_ms);
 
-// Read `keep_awake` from config.json (missing/broken file ⇒ off).
+// Read `keep_awake` from config.json (missing ⇒ on, broken ⇒ off).
 int keep_awake_load(void);
 // Persist the setting. 0 on success.
 int keep_awake_save(int enabled);

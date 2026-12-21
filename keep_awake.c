@@ -48,7 +48,7 @@ int keep_awake_load(void) {
     char dir[1024], path[1100], buf[4096];
     if (cfg_path(path, sizeof path, dir, sizeof dir) != 0) return 0;
     FILE *f = fopen(path, "rb");
-    if (!f) return 0;
+    if (!f) return errno == ENOENT;
     size_t n = fread(buf, 1, sizeof buf - 1, f);
     fclose(f);
     buf[n] = '\0';
@@ -270,7 +270,7 @@ int cmd_config(int argc, char **argv) {
         printf("Usage: todoforai-bridge config [keep-awake [on|off]]\n\n"
                "  keep-awake on|off  keep this computer from sleeping while agents run a task\n"
                "                     (released ~2 min after the last one). Display sleep and\n"
-               "                     screen lock are untouched — lock your screen. Off by default.\n");
+               "                     screen lock are untouched — lock your screen. On by default.\n");
         return 0;
     }
     fprintf(stderr, "Usage: todoforai-bridge config [keep-awake [on|off]]\n");

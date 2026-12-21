@@ -42,7 +42,7 @@ int main(void) {
     if (!mkdtemp(tmpl)) { perror("mkdtemp"); return 1; }
     setenv("XDG_CONFIG_HOME", tmpl, 1);
     setenv("HOME", tmpl, 1);   // macOS ignores XDG: never touch the real config
-    CHECK(keep_awake_load() == 0,                   "no file: off");
+    CHECK(keep_awake_load() == 1,                   "no file: on");
     CHECK(keep_awake_save(1) == 0 && keep_awake_load() == 1, "save on → load on");
     CHECK(keep_awake_save(0) == 0 && keep_awake_load() == 0, "save off → load off");
     char dir[512], path[600];
@@ -58,7 +58,7 @@ int main(void) {
 
     printf("daemon flow\n");
     keep_awake_save(0);
-    CHECK(!keep_awake_tick(0, 0) || !keep_awake_active(), "default off: no hold");
+    CHECK(!keep_awake_tick(0, 0) || !keep_awake_active(), "explicit off: no hold");
     keep_awake_tick(1, 10);
     CHECK(!keep_awake_active(),                     "off + busy: no hold");
     keep_awake_tick(0, 20);

@@ -318,7 +318,7 @@ todoforai-bridge policy list            # restart bridge to apply
 - Fail closed: bad policy file ⇒ all paths denied, no shells, reason on
   stderr.
 
-## Keep awake while agents work (optional, off by default)
+## Keep awake while agents work (automatic)
 
 While at least one task runs (a RUN step, incl. parked ones, or an open adb
 relay stream) the bridge holds an OS **system-sleep** inhibitor, and drops it
@@ -329,8 +329,8 @@ touched, nothing wakes a sleeping machine, and nothing is held while idle.
 todoforai-bridge config keep-awake on    # or off; `config` shows the state
 ```
 
-Or the HostCard menu → "Keep awake while agents work". Stored in
-`<config dir>/config.json` (`{"keep_awake": true}`, next to `credentials.json`).
+Overrides are stored in
+`<config dir>/config.json` (`{"keep_awake": false}`, next to `credentials.json`).
 The backend may write this file (the UI toggle), so it never holds anything
 security-relevant — that is `policy.json`'s job.
 
