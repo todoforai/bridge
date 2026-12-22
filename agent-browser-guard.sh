@@ -13,8 +13,8 @@
 # Fast path: when this shell's bridge (TODOFORAI_CDP_LOCAL_PORT) serves the
 # TODOforAI browser of a connect URL on this machine, the session talks to it
 # over loopback (bridge cdp_local.h) instead of through the backend; the pin
-# stays the cloud URL, and any doubt (no bridge, probe fails, link drops)
-# means the cloud URL. `whoami` shows transport=local|cloud.
+# stays the cloud URL, and any doubt (no bridge, probe fails, the bridge refuses
+# the dial, link drops) means the cloud URL. `whoami` shows transport=local|cloud.
 set -f
 unset AGENT_BROWSER_JSON   # internal probes parse plain text; --json still works per call
 
@@ -87,7 +87,8 @@ save() {
     || die "cannot record the connected browser in $pin; refusing to run unguarded"
   rm -f "$via_f"; target=$1; via=$1
 }
-# Loopback twin of a TODOforAI extension URL, if this machine's bridge serves that browser now.
+# Loopback twin of a TODOforAI extension URL, if this machine's bridge may serve that browser now.
+# The probe is a local hint (no backend round trip); the bridge authorizes the dial itself.
 probe() { [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http${1#ws}" 2>/dev/null)" = 200 ]; }
 local_of() {
   case ${TODOFORAI_CDP_LOCAL_PORT:-} in ''|*[!0-9]*) return 1;; esac

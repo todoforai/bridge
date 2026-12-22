@@ -133,7 +133,7 @@ typedef struct {
     char nonce[33];        // ext: the bnonce we sent
     char client_id[40];    // cli: "local:<hex>"
     char check_id[33];     // scoped client only, for the life of this socket
-    char accept[32];       // WS accept key (empty = HTTP probe)
+    char accept[32];       // WS accept key
     char todo[65];
     int64_t deadline;      // S_AUTH: auth by; S_CLOSING: fd closed by
     uint8_t *rx; size_t rx_len, rx_cap;
@@ -354,8 +354,8 @@ static void rand_hex(char *out, size_t bytes) {
 // Nothing (including the HTTP 101) is sent until the authorization finishes.
 static void admit(int i, int r) {
     conn_t *c = &g_c[i];
-    if (c->kind == K_CLI && (r < 0 || !c->accept[0])) {
-        http_status(c->fd, r < 0 ? "404 Not Found" : "200 OK");
+    if (c->kind == K_CLI && r < 0) {
+        http_status(c->fd, "404 Not Found");
         conn_drop(i);
         return;
     }
@@ -386,11 +386,12 @@ static void admit(int i, int r) {
 void cdp_local_accept(ws_fd_t fd, int ext, const char *ws_key, const char *token, const char *todo_id) {
     init_once();
     int r = !ext && token && *token ? res_for_token(token) : -1;
-    if (!ext && r >= 0 && !ws_key) { http_close(fd, "200 OK"); return; }
-    if ((ext && !ws_key) || (!ext && r < 0 && (!g_check || !token || strlen(token) != 22 ||
-            !safe_id(token, 22, 22) || strpbrk(token, ".:") || !cdp_local_count(1)))) {
-        http_close(fd, "404 Not Found"); return;
-    }
+    // A project token may be one of the browsers here: only the backend can tell.
+    int maybe = !ext && r < 0 && g_check && token && strlen(token) == 22 && safe_id(token, 22, 22)
+                && !strpbrk(token, ".:") && cdp_local_count(1);
+    // The probe is a routing hint answered here; authorization happens once, on the upgrade.
+    if (!ws_key) { http_close(fd, r >= 0 || maybe ? "200 OK" : "404 Not Found"); return; }
+    if (!ext && r < 0 && !maybe) { http_close(fd, "404 Not Found"); return; }
     int i = slot();
     if (i < 0) { http_close(fd, "503 Service Unavailable"); return; }
     int one = 1;

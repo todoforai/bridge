@@ -14,16 +14,18 @@
 //    squatting the port can neither drive the browser nor pose as it.
 //  - A CDP client presents the browser's cdpToken, like on the cloud path;
 //    we route the owner by hex SHA1(token). For compact project tokens, ask
-//    the backend over Noise on each probe and upgrade. The reply binds this
-//    request to an authenticated extension and the current owner token hash.
+//    the backend over Noise on each upgrade. The reply binds this request
+//    to an authenticated extension and the current owner token hash.
 //    Only approved sockets carry CDP. Revoke or Noise loss cuts them (4403).
 //    The guard only dials us when TODOFORAI_CDP_LOCAL_PORT is in its env,
 //    which a RUN gets only from the bridge holding the port (not a squatter).
 //
 //   GET /cdp-local/ext (Origin chrome-/moz-extension://)  — the extension
 //   GET /cdp-local/cdp?token=…[&todoId=…] (no Origin)     — agent-browser.
-//       Without Upgrade it is the guard's probe: 200 when an authenticated
-//       extension serves that token, else 404 (→ the cloud URL).
+//       Without Upgrade it is the guard's probe, answered without the backend:
+//       200 when the upgrade is worth dialling (an authenticated extension
+//       serves that token, or the token is project-shaped and one is attached),
+//       else 404 (→ the cloud URL). Only the upgrade is authorized.
 //
 // Bridge↔extension text frames are `<verb> <args>` + optional `\n<body>`, so
 // routing never parses CDP JSON:

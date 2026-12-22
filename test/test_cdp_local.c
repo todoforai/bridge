@@ -246,14 +246,15 @@ int main(void) {
     expect_close(c1, 4403); close(c1);
     assert(ws_recv(ext, m, sizeof m, &op) == -1);
 
-    // A successful HTTP probe isn't a grant for the next socket.
+    // The probe is a hint answered without the backend; each upgrade is authorized.
     {
         const char *req = "GET /cdp-local/cdp?token=project_A_012345678901 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
         const char *path = "/cdp-local/cdp?token=project_A_012345678901&todoId=t1";
         assert(http(req) == 404);
-        cdp_local_backend(check_cb, th);
-        assert(http(req) == 200 && !strcmp(ended, request));
         cdp_local_backend(check_cb, NULL);
+        request[0] = 0;
+        assert(http(req) == 200 && !request[0]);
+        assert(http("GET /cdp-local/cdp?token=g.user.0123456789012345 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n") == 404);
         int sa = ws_begin(path, NULL); tick(10);
         struct pollfd fd = { .fd = sa, .events = POLLIN };
         assert(poll(&fd, 1, 0) == 0 && cdp_local_count(0) == 0);
