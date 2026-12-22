@@ -140,9 +140,9 @@ bounded() {
   m=$(mktemp "${TMPDIR:-/tmp}/ab-guard.XXXXXX") && rm -f "$m" || die "mktemp failed"
   "$real" --session "$sess" ${via:+--cdp "$via"} "$@" 9>&- & cp=$!
   ( sleep "$t"; : >"$m"; kill -9 "$cp" ) >/dev/null 2>&1 9>&- & wp=$!
-  wait "$cp"; rc=$?
+  wait "$cp"; brc=$?   # not `rc`: run() cleans up through bounded before returning its own
   kill "$wp" 2>/dev/null; wait "$wp" 2>/dev/null
-  [ -e "$m" ] || return $rc
+  [ -e "$m" ] || return $brc
   rm -f "$m"; stop_daemon; return 124
 }
 # Fresh daemon before (re)pinning: a live one keeps its old browser whatever --cdp says, and one
