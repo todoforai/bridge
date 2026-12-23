@@ -4437,10 +4437,15 @@ static int local_run_cb(void *ctx, uint32_t id, int ev, const char *p, size_t n)
         if (e->shell.streams[i].id == id) e->local_token = e->shell.streams[i].run_token;
     if (!e->local_token || !live_run_token(e, e->local_token))
         send_error(e, NULL, 0, NULL, 0, "EXPIRED", "the parent run ended");
-    else if (!json_get_str(p, n, "type", &type, &tl) || tl != 3 || memcmp(type, "run", 3) != 0 ||
+    else if (json_get_str(p, n, "type", &type, &tl) && tl == 5 && memcmp(type, "input", 5) == 0) {
+        session_t *s = json_get_str(p, n, "sessionId", &v, &vl) ? find_session(e, v, vl) : NULL;
+        if (s && s->local == id) handle_command(e, p, n);
+        else send_error(e, NULL, 0, NULL, 0, "SESSION_NOT_FOUND", "not a running command of this client");
+    }
+    else if (!type || tl != 3 || memcmp(type, "run", 3) != 0 ||
         json_get_str(p, n, "sessionId", &v, &vl) || json_get_bool(p, n, "detached", &flag) ||
         json_get_bool(p, n, "background", &flag) || json_get_bool(p, n, "backgroundOnPark", &flag))
-        send_error(e, NULL, 0, NULL, 0, "UNSUPPORTED", "a local client sends plain one-shot `run` frames only");
+        send_error(e, NULL, 0, NULL, 0, "UNSUPPORTED", "a local client sends plain one-shot `run` frames, and `input` to them");
     else handle_command(e, p, n);
     e->local_token = NULL;
     e->local_now = 0;
@@ -5078,6 +5083,7 @@ int bridge_main(int argc, char **argv) {
         if (strcmp(a0, "tfa-cat") == 0) return cmd_cat(argc, argv);
         if (strcmp(a0, "tfa-skill") == 0) return cmd_skill(argc, argv);
         if (strcmp(a0, "tfa-acp") == 0) return cmd_acp(argc, argv);
+        if (strcmp(a0, "bash") == 0) return cmd_acp_bash(argc, argv);
         if (strcmp(a0, "adb") == 0) return cmd_adb(argc, argv);
         if (bridge_cli_builtin(a0)) return cmd_cli(a0, argc, argv);
     }
@@ -5322,6 +5328,7 @@ int bridge_main(int argc, char **argv) {
     bridge_link_tool(bridge_jobs_self_path(), "tools/bin", "tfa-cat", 1);   // on PATH for every RUN
     bridge_link_tool(bridge_jobs_self_path(), "tools/bin", "tfa-skill", 1);
     bridge_link_tool(bridge_jobs_self_path(), "tools/bin", "tfa-acp", 1);
+    bridge_link_tool(bridge_jobs_self_path(), ACP_SHELL_DIR, "bash", 1);    // only on the PATH of what tfa-acp starts
     bridge_link_tool(bridge_jobs_self_path(), "tools/bin", "adb", 0);       // phones by name; else the real adb
     // Built-in tfa-* CLIs run the deployed backend's code, so they are always current:
     // agent shells get them from bin/shims (first on their PATH), ahead of any stale

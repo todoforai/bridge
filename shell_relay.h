@@ -27,9 +27,9 @@
 // answered "ok\n" once the backend took it (SHELL_READY), then raw bytes both ways
 // (SHELL_DATA each way) until either side closes. It has no deadline while open: it
 // ends with its client, the backend's SHELL_CLOSE, or the backend connection.
-// A `run` (a local agent's own shell commands, `tfa-agent`) is the one kind served
+// A `run` (a local agent's own shell commands: `tfa-agent`, the `bash` of `tfa-acp`) is the one kind served
 // here and never relayed: {"kind":"run","token":…}\n, then the RUN wire of main.c,
-// one JSON frame per line each way (`run` up; `run_started` / `output` /
+// one JSON frame per line each way (`run`, and `input` to it, up; `run_started` / `output` /
 // `step_awaiting_input` / `step_done` / `error` down). The command lives with its
 // connection: hanging up stops it, and so does a reconnect to the backend (the token is that link's). A refusal is the usual "error: <reason>\n".
 // An attach declares `size`; anything but exactly that many bytes before EOF

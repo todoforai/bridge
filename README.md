@@ -168,6 +168,12 @@ dumb pipe: the protocol is spoken at the other end. The local agent stays signed
 the machine's user; its login never leaves the machine. stderr and the exit code are
 the run's own.
 
+Commands the agent runs in a terminal go through the bridge too: `tfa-acp` puts
+`~/.todoforai/tools/acp/bash` first on the agent's PATH, and its `bash -c CMD` on a TTY becomes
+a bridge RUN (loopback relay kind `run`), with the same PTY, tools and policy as every other
+bash call. The agent keeps its own timeouts, backgrounding, typing and kill. Any other use of
+`bash` (scripts, MCP servers on pipes) is the machine's own.
+
 ### `tfa-cat` — cat for AI agents that shows images and PDFs to the model
 
 A terminal can't carry an image to an LLM: raw PNG bytes in a PTY are noise,

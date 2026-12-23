@@ -153,6 +153,24 @@ int main(int argc, char **argv) {
     CHECK(active(e) == 0 && kill((pid_t)pid, 0) != 0, "[hangup] active=%d alive=%d", active(e), kill((pid_t)pid, 0) == 0);
     CHECK(e->local_open == 0 && g_cloud == 0, "[hangup] open=%d cloud=%d", e->local_open, g_cloud);
 
+    // 5b. It types into its own command only.
+    fd = dial(e, "dst_secret");
+    ask(fd, "read x; echo got=$x", "");
+    CHECK(until(e, fd, "step_awaiting_input", 8000), "[input] never waited: %s", g_in);
+    const char *st = frame("run_started"), *sid = NULL; size_t sl = 0;
+    CHECK(st && json_get_str(st, strlen(st), "sessionId", &sid, &sl), "[input] no sessionId");
+    char typed[256];
+    int tn = snprintf(typed, sizeof typed, "{\"type\":\"input\",\"sessionId\":\"%.*s\",\"data\":\"aGkK\"}\n", (int)sl, sid);
+    int other = dial(e, "dst_secret");
+    assert(send(other, typed, (size_t)tn, 0) == tn);
+    CHECK(until(e, other, "error", 2000) && strstr(g_in, "SESSION_NOT_FOUND"), "[input] foreign: %s", g_in);
+    close(other);
+    g_in_len = 0; g_in[0] = '\0';
+    assert(send(fd, typed, (size_t)tn, 0) == tn);
+    CHECK(until(e, fd, "step_done", 5000) && strstr(g_out, "got=hi"), "[input] out=%s", g_out);
+    close(fd);
+    idle(e, 50);
+
     // 6. A reconnect to the backend ends what the old link's token started.
     fd = dial(e, "dst_secret");
     ask(fd, "sleep 30", "");
