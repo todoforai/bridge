@@ -5,9 +5,6 @@
 
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE
-#ifndef _DARWIN_C_SOURCE
-#define _DARWIN_C_SOURCE   // cfmakeraw
-#endif
 
 #include "subcmd.h"
 #include "shell_relay.h"
@@ -33,11 +30,9 @@
 #  define sh_close(fd)       _close(fd)
 typedef int sh_ssize;
 #else
-#  include <poll.h>
 #  include <signal.h>
 #  include <sys/stat.h>
 #  include <sys/wait.h>
-#  include <termios.h>
 #  include <unistd.h>
 #  define sh_read(fd, b, n)  read(fd, b, n)
 #  define sh_write(fd, b, n) write(fd, b, n)
@@ -100,34 +95,6 @@ int cmd_live(int argc, char **argv) {
     return out_ok ? 0 : 141;  // 128+SIGPIPE, what cat reports under pipefail
 }
 
-#ifndef _WIN32
-// Take the bridge's `bash` (cmd_acp_bash) off PATH, wherever it stands, and with `on` put it first.
-static void acp_shell_path(int on) {
-    const char *home = getenv("HOME"), *path = getenv("PATH");
-    char dir[1024], sh[1040];
-    if (!home || !path || snprintf(dir, sizeof dir, "%s/.todoforai/" ACP_SHELL_DIR, home) >= (int)sizeof dir) return;
-    snprintf(sh, sizeof sh, "%s/bash", dir);
-    if (on && access(sh, X_OK) != 0) {
-        fprintf(stderr, "tfa-acp: no %s; the agent's commands run in its own terminal\n", sh);
-        on = 0;
-    }
-    size_t dn = strlen(dir), n = 0;
-    char *p = malloc(dn + strlen(path) + 2);
-    if (!p) return;
-    if (on) n = (size_t)sprintf(p, "%s", dir);
-    int first = !on;
-    for (const char *q = path;; ) {
-        size_t len = strcspn(q, ":");
-        if (len != dn || memcmp(q, dir, dn)) { n += (size_t)sprintf(p + n, "%s%.*s", first ? "" : ":", (int)len, q); first = 0; }
-        if (!q[len]) break;
-        q += len + 1;
-    }
-    p[n] = '\0';
-    setenv("PATH", p, 1);
-    free(p);
-}
-#endif
-
 // ── `tfa-acp` — a local agent's stdio (ACP: JSON-RPC lines) as a pipe to the TODOforAI agent ──
 // `tfa-acp agy acp`: runs the command with plain pipes (no PTY: nothing echoes,
 // nothing rewrites newlines) and relays its stdin/stdout through the daemon as a
@@ -163,7 +130,6 @@ int cmd_acp(int argc, char **argv) {
         signal(SIGPIPE, SIG_DFL);
         dup2(in[0], 0); dup2(out[1], 1);
         close(in[0]); close(in[1]); close(out[0]); close(out[1]); shell_client_close(s);
-        acp_shell_path(1);
         execvp(argv[1], argv + 1);
         fprintf(stderr, "tfa-acp: %s: %s\n", argv[1], strerror(errno));
         _exit(errno == ENOENT ? 127 : 126);
@@ -188,126 +154,6 @@ int cmd_acp(int argc, char **argv) {
     return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0);
 #endif
 }
-
-// ── `bash` of an ACP agent ──
-// agy has no ACP terminals: it runs every command itself, as `bash -c CMD` on a PTY of its own.
-// tfa-acp puts this first on its PATH, so the command runs in a bridge PTY (relay kind `run`)
-// like any other bash call, and this process only carries the terminal: output down, typing up.
-// The agent keeps its timeouts, backgrounding and kill: when this process ends, so does the command.
-// Anything else called bash (scripts, an MCP server on pipes) is the real one.
-#ifndef _WIN32
-extern char **environ;
-
-// CMD after the variables the agent set for it; the bridge sets the API token itself.
-static char *acp_bash_script(const char *cmd) {
-    static const char *const pre[] = { "ANTIGRAVITY_", "TODOFORAI_" };
-    size_t cap = strlen(cmd) + 1, n = 0;
-    for (char **e = environ; *e; e++) cap += strlen(*e) * 4 + 16;
-    char *out = malloc(cap);
-    if (!out) return NULL;
-    for (char **e = environ; *e; e++) {
-        const char *eq = strchr(*e, '=');
-        if (!eq || (strncmp(*e, pre[0], strlen(pre[0])) && strncmp(*e, pre[1], strlen(pre[1])))) continue;
-        if (!strncmp(*e, "TODOFORAI_API_TOKEN=", 20)) continue;
-        if (strspn(*e, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != (size_t)(eq - *e)) continue;   // it becomes shell text
-        n += (size_t)sprintf(out + n, "export %.*s='", (int)(eq - *e), *e);
-        for (const char *v = eq + 1; *v; v++) {
-            if (*v == '\'') { memcpy(out + n, "'\\''", 4); n += 4; } else out[n++] = *v;
-        }
-        out[n++] = '\''; out[n++] = '\n';
-    }
-    strcpy(out + n, cmd);
-    return out;
-}
-
-// One frame up: `head` (JSON without its end), then `key` = base64 of the bytes.
-static int acp_bash_send(ws_fd_t s, const char *head, const char *key, const void *p, size_t n) {
-    size_t hn = strlen(head), cap = hn + strlen(key) + n / 3 * 4 + 32;
-    char *f = malloc(cap);
-    if (!f) return -1;
-    size_t u = (size_t)sprintf(f, "%s,\"%s\":\"", head, key);
-    u += b64_encode(p, n, f + u, cap - u);
-    memcpy(f + u, "\"}\n", 3);
-    int rc = shell_client_send(s, f, u + 3);
-    free(f);
-    return rc;
-}
-
-int cmd_acp_bash(int argc, char **argv) {
-    acp_shell_path(0);
-    if (argc != 3 || strcmp(argv[1], "-c") || !isatty(0) || !isatty(1)) {
-        execvp("bash", argv);
-        perror("bash");
-        return 127;
-    }
-    char err[256] = "", cwd[4096], head[8192]; size_t u = 0;
-    char *script = acp_bash_script(argv[2]);
-    ws_fd_t s = shell_client_open("run", NULL, NULL, -1, NULL, 0, err, sizeof err);
-    if (s == WS_INVALID_FD || !script) { fprintf(stderr, "bash: %s\n", *err ? err : "out of memory"); return 126; }
-    if (!getcwd(cwd, sizeof cwd)) { perror("bash: getcwd"); return 126; }
-    int hn = snprintf(head, sizeof head, "{\"type\":\"run\",\"blockId\":\"acp_%ld\",\"output\":\"raw\",\"cwd\":", (long)getpid());
-    u = (size_t)hn;
-    if (json_emit_str(head, sizeof head - 1, &u, cwd, -1) < 0) { fprintf(stderr, "bash: path too long\n"); return 126; }
-    head[u] = '\0';
-    // The bridge's PTY is the terminal now: it echoes, turns ^C into a signal and ends lines with \r\n.
-    struct termios t;
-    if (tcgetattr(0, &t) == 0) { cfmakeraw(&t); tcsetattr(0, TCSANOW, &t); }
-    if (acp_bash_send(s, head, "cmdB64", script, strlen(script)) != 0) { fprintf(stderr, "bash: bridge daemon hung up\r\n"); return 126; }
-    free(script);
-
-    char *in = NULL; size_t len = 0, cap = 0;
-    char sid[64] = "";
-    for (;;) {
-        struct pollfd p[2] = { { .fd = s, .events = POLLIN }, { .fd = *sid ? 0 : -1, .events = POLLIN } };
-        if (poll(p, 2, -1) < 0) { if (errno == EINTR) continue; break; }
-        if (p[1].revents) {
-            char key[3000];
-            ssize_t r = read(0, key, sizeof key);
-            if (r <= 0) break;   // the agent closed its terminal
-            snprintf(head, sizeof head, "{\"type\":\"input\",\"sessionId\":\"%s\"", sid);
-            if (acp_bash_send(s, head, "data", key, (size_t)r) != 0) break;
-        }
-        if (!p[0].revents) continue;
-        if (cap - len < 65536) {
-            char *g = realloc(in, cap = cap * 2 + 131072);
-            if (!g) break;
-            in = g;
-        }
-        long r = shell_client_recv(s, in + len, cap - len);
-        if (r <= 0) break;
-        len += (size_t)r;
-        size_t at = 0;
-        for (char *nl; (nl = memchr(in + at, '\n', len - at)); at = (size_t)(nl - in) + 1) {
-            const char *f = in + at, *v = NULL, *d = NULL; size_t fn = (size_t)(nl - f), vn = 0, dn = 0;
-            if (!json_get_str(f, fn, "type", &v, &vn)) { fprintf(stderr, "bash: %.*s\r\n", (int)fn, f); return 126; }   // the relay's "error: <reason>"
-            #define IS(t) (vn == sizeof t - 1 && !memcmp(v, t, vn))
-            if (IS("output") && json_get_str(f, fn, "data", &d, &dn)) {
-                char *raw = malloc(dn + 4);
-                if (!raw) return 1;
-                int rc = write_all(1, raw, b64_decode(d, dn, raw, dn + 4));
-                free(raw);
-                if (rc < 0) return 141;
-            } else if (IS("run_started")) {
-                if (json_get_str(f, fn, "sessionId", &d, &dn) && dn < sizeof sid) { memcpy(sid, d, dn); sid[dn] = '\0'; }
-            } else if (IS("step_done")) {
-                long code = 1;   // null: the shell was killed
-                json_get_long(f, fn, "exitCode", &code);
-                return code < 0 ? 128 - (int)code : (int)code;   // -N: signal N
-            } else if (IS("error")) {
-                char why[1024]; size_t wn = 0;
-                if (!json_get_str_decoded(f, fn, "message", why, sizeof why, &wn)) snprintf(why, sizeof why, "refused by the bridge");
-                fprintf(stderr, "bash: %s\r\n", why);
-                if (!*sid) return 126;   // it never started; later ones are about a keystroke
-            }
-            #undef IS
-        }
-        memmove(in, in + at, len - at);
-        len -= at;
-    }
-    fprintf(stderr, "bash: the bridge ended this command\r\n");
-    return 1;
-}
-#endif
 
 // ── `tfa-cat` — cat, except media printed to the agent's terminal reaches the model ──
 // POSIX: the bridge symlinks ~/.todoforai/tools/bin/tfa-cat to itself and

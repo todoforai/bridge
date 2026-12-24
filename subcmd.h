@@ -31,9 +31,6 @@ int  cmd_live(int argc, char **argv);
 int  cmd_cat(int argc, char **argv);
 // `tfa-acp`: a local ACP agent's stdio piped to the TODOforAI agent (POSIX); dispatched like tfa-cat.
 int  cmd_acp(int argc, char **argv);
-// `bash` as an ACP agent finds it (first on its PATH, below ~/.todoforai): its terminal commands run in a bridge PTY.
-#define ACP_SHELL_DIR "tools/acp"
-int  cmd_acp_bash(int argc, char **argv);
 // `tfa-skill`: a skill's files on this machine (shell_cli.c); dispatched like tfa-cat.
 int  cmd_skill(int argc, char **argv);
 // The built-in `tfa-*` CLIs (BRIDGE_CLI_NAMES): argv to the backend, which runs
