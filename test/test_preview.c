@@ -23,6 +23,7 @@
 #include "../json.h"
 #include "../preview.h"
 #include "../preview_ws.h"
+#include "../preview_tcp.h"
 #include <poll.h>
 
 // ── Tiny HTTP/1.0 server ────────────────────────────────────────────────────
@@ -257,10 +258,108 @@ static void pws_pump(preview_ws_relay_t *r, int timeout_ms) {
         preview_ws_service(r, pfds, 0, n);
 }
 
+// ── preview_tcp: opaque bytes both ways, flow control, early close ──────────
+static char  *g_tcp_in;  static size_t g_tcp_in_len;      // bytes the backend side received
+static size_t g_tcp_acked; static int g_tcp_opened, g_tcp_closed; static char g_tcp_err[200];
+
+static int tcp_collect(void *ctx, const char *json, size_t len) {
+    (void)ctx;
+    assert(len <= 64 * 1024 - 16);
+    const char *t, *p, *b; size_t tl, pl, bl; long n;
+    assert(json_get_str(json, len, "type", &t, &tl) && json_get_obj(json, len, "payload", &p, &pl));
+    if (tl == 18) {        // preview:tcp_opened
+        g_tcp_opened++;
+        size_t el; g_tcp_err[0] = 0; json_get_str_decoded(p, pl, "error", g_tcp_err, sizeof g_tcp_err, &el);
+    } else if (memcmp(t, "preview:tcp_data", tl) == 0) {
+        assert(json_get_str(p, pl, "b64", &b, &bl));
+        g_tcp_in_len += b64_decode(b, bl, (uint8_t *)g_tcp_in + g_tcp_in_len, bl);
+    } else if (memcmp(t, "preview:tcp_ack", tl) == 0) {
+        assert(json_get_long(p, pl, "bytes", &n)); g_tcp_acked += (size_t)n;
+    } else g_tcp_closed++;
+    return 0;
+}
+
+static void tcp_spin(preview_tcp_relay_t *r, int ms) {
+    for (int i = 0; i < ms; i++) {
+        struct pollfd p[PREVIEW_TCP_MAX_STREAMS]; size_t n = 0;
+        preview_tcp_fill_pfds(r, p, &n, PREVIEW_TCP_MAX_STREAMS);
+        if (poll(p, n, 1) > 0) preview_tcp_service(r, p, 0, n);
+    }
+}
+
+// Condition-based: a loaded CI machine may schedule the server thread late.
+#define TCP_WAIT(r, cond) do { for (int w_ = 0; w_ < 10000 && !(cond); w_++) tcp_spin(r, 1); assert(cond); } while (0)
+
+static void tcp_frame(preview_tcp_relay_t *r, const char *type, const char *payload) {
+    preview_tcp_on_frame(r, type, strlen(type), payload, strlen(payload));
+}
+
+#define TCP_BIG (3 * 1024 * 1024)
+// Echoes until EOF or, on a leading 'D', sends TCP_BIG bytes and closes.
+static void *tcp_server(void *arg) {
+    int lfd = *(int *)arg, c;
+    while ((c = accept(lfd, NULL, NULL)) >= 0) {
+        static char b[65536]; long n;
+        while ((n = read(c, b, sizeof b)) > 0) {
+            if (b[0] == 'D') {
+                char *big = malloc(TCP_BIG);
+                for (size_t i = 0; i < TCP_BIG; i++) big[i] = (char)(i * 31 >> 3);
+                (void)write_exact(c, (uint8_t *)big, TCP_BIG); free(big); break;
+            }
+            if (write_exact(c, (uint8_t *)b, (size_t)n) != 0) break;
+        }
+        close(c);
+    }
+    return NULL;
+}
+
+static void test_preview_tcp(void) {
+    static int lfd; static preview_tcp_relay_t r;
+    struct sockaddr_in a = { .sin_family = AF_INET }; socklen_t al = sizeof a;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    lfd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(bind(lfd, (struct sockaddr *)&a, al) == 0 && getsockname(lfd, (struct sockaddr *)&a, &al) == 0 && listen(lfd, 8) == 0);
+    pthread_t t; pthread_create(&t, NULL, tcp_server, &lfd); pthread_detach(t);
+    g_tcp_in = malloc(TCP_BIG + 65536);
+    preview_tcp_init(&r, tcp_collect, NULL, NULL);
+    char open[128]; snprintf(open, sizeof open, "{\"streamId\":\"s1\",\"port\":%d}", ntohs(a.sin_port));
+
+    tcp_frame(&r, "open", open);                       // unregistered port
+    assert(g_tcp_opened == 1 && strstr(g_tcp_err, "not registered"));
+    bridge_preview_allow_port(ntohs(a.sin_port));
+    tcp_frame(&r, "open", open);
+    assert(g_tcp_opened == 2 && !g_tcp_err[0]);
+
+    tcp_frame(&r, "data", "{\"streamId\":\"s1\",\"b64\":\"aGVsbG8=\"}");   // echo + ack
+    TCP_WAIT(&r, g_tcp_in_len == 5 && g_tcp_acked == 5);
+    assert(memcmp(g_tcp_in, "hello", 5) == 0);
+    tcp_frame(&r, "close", "{\"streamId\":\"s1\"}");
+    assert(r.streams[0].fd == WS_INVALID_FD && g_tcp_closed == 0);
+
+    g_tcp_in_len = 0;                                  // 3MB down: stops at the window …
+    tcp_frame(&r, "open", open);
+    tcp_frame(&r, "data", "{\"streamId\":\"s1\",\"b64\":\"RA==\"}");
+    TCP_WAIT(&r, g_tcp_in_len > PREVIEW_TCP_WINDOW - PREVIEW_TCP_CHUNK);
+    tcp_spin(&r, 50);
+    assert(g_tcp_in_len <= PREVIEW_TCP_WINDOW && !g_tcp_closed);
+    for (size_t acked = 0; !g_tcp_closed;) {           // … and resumes on acks
+        char ack[96]; size_t n = g_tcp_in_len - acked; acked = g_tcp_in_len;
+        snprintf(ack, sizeof ack, "{\"streamId\":\"s1\",\"bytes\":%zu}", n);
+        tcp_frame(&r, "ack", ack); tcp_spin(&r, 20);
+    }
+    assert(g_tcp_in_len == TCP_BIG);
+    for (size_t i = 0; i < TCP_BIG; i++) assert(g_tcp_in[i] == (char)(i * 31 >> 3));
+    preview_tcp_close_all(&r); free(g_tcp_in);
+    printf("preview_tcp: gate, echo+ack, 3MB flow-controlled download OK\n");
+}
+
 int main(int argc, char **argv) {
     // Job workers are this same binary, re-executed.
     if (argc >= 3 && strcmp(argv[1], "__job") == 0)
         return bridge_job_worker_main(preview_job_body);
+    // First, with its listener left open: the other tests' server threads keep calling accept()
+    // on fd numbers they closed, and would steal its connections if one were reused.
+    test_preview_tcp();
     bridge_jobs_init_self(argv[0]);
 
     signal(SIGPIPE, SIG_IGN);

@@ -457,6 +457,8 @@ int bridge_identity_json(char *out, size_t out_cap, int top_level) {
     // Capability: RUN understands background/backgroundOnPark (bg_task.h).
     // Older bridges ignore the fields and run in the foreground.
     if (json_emit_raw(out, out_cap, &u, ",\"backgroundTasks\":true", 23) < 0) return -1;
+    // Capability: preview:tcp_* frames (preview_tcp.h).
+    if (json_emit_raw(out, out_cap, &u, ",\"previewTcp\":true", 18) < 0) return -1;
     {
         char mf[32];
         int mn = snprintf(mf, sizeof mf, ",\"maxFrame\":%d", BRIDGE_MAX_RECV_FRAME);
