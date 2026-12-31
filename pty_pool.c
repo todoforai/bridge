@@ -39,7 +39,8 @@ typedef struct {
 } spare_t;
 
 static spare_t     g_spares[PTY_POOL_MAX];
-static int         g_target;
+static int         g_cap;          // most spares to keep; 0 = off
+static int64_t     g_last_run_ms;  // under the lock
 static const char *g_shell;
 static char        g_init[BRIDGE_PTY_INIT_CAP + sizeof MARKER_CMD];
 static size_t      g_init_len;
@@ -92,7 +93,18 @@ static int64_t pool_now_ms(void) {
 #endif
 }
 
-int pty_pool_target(void)      { return g_target; }
+// Lock held.
+static int target_at(int64_t now) {
+    return now - g_last_run_ms < PTY_POOL_IDLE_MS ? g_cap : 0;
+}
+
+int pty_pool_target(void) {
+    LOCK();
+    int n = target_at(pool_now_ms());
+    UNLOCK();
+    return n;
+}
+
 int pty_pool_ready_count(void) {
     int n = 0;
     LOCK();
@@ -152,20 +164,20 @@ static void spare_poll_ready(spare_t *sp) {
 }
 
 int pty_pool_take(bridge_pty_t *out) {
-    if (!g_target) return 0;
+    if (!g_cap) return 0;
     LOCK();
-    for (int i = 0; i < g_target; i++) {
+    g_last_run_ms = pool_now_ms();
+    SIGNAL();
+    for (int i = 0; i < g_cap; i++) {
         spare_t *sp = &g_spares[i];
         if (!sp->ready) continue;
         int code;
         if (bridge_pty_reap(&sp->pty, &code)) {
             sp->ready = 0; // worker cleans up the dead shell
-            SIGNAL();
             continue;
         }
         *out = sp->pty;
         memset(sp, 0, sizeof *sp);
-        SIGNAL();
         UNLOCK();
         return 1;
     }
@@ -179,7 +191,7 @@ static DWORD WINAPI refill(void *unused) {
 static void *refill(void *unused) {
 #endif
     (void)unused;
-    // A single probe validates the shell on startup and after a failure.
+    // A single probe validates the shell on first use and after a failure.
     // Healthy refills still start all missing shells in parallel.
     int probe = 1, delay = 1;
     int64_t retry = 0;
@@ -188,16 +200,17 @@ static void *refill(void *unused) {
         int64_t now = pool_now_ms();
         int pending = 0, failed = 0, vacant = -1;
         int poll_ms = 1000;
-        for (int i = 0; i < g_target && !stopping; i++) {
+        for (int i = 0; i < g_cap && !stopping; i++) {
             spare_t *sp = &g_spares[i];
             if (!sp->live) { vacant = i; continue; }
             int code;
             int64_t age = now - sp->spawned_ms;
             int starting = !sp->ready && sp->pty.alive;
-            if (!sp->pty.alive || bridge_pty_reap(&sp->pty, &code) ||
-                age >= (sp->ready ? PTY_POOL_MAX_AGE_MS - i * 1000 : 30000)) {
+            int idle = !target_at(now);
+            if (idle || !sp->pty.alive || bridge_pty_reap(&sp->pty, &code) ||
+                age >= (sp->ready ? PTY_POOL_IDLE_MS + i * 1000 : 30000)) {
                 // A spare reaped by take() had already reached the prompt.
-                if (starting) failed = 1;
+                if (starting && !idle) failed = 1;
                 spare_t old = *sp;
                 memset(sp, 0, sizeof *sp);
                 vacant = i;
@@ -219,7 +232,7 @@ static void *refill(void *unused) {
             }
         }
         if (stopping) break;
-        if (!failed && vacant >= 0 && now >= retry && (!probe || !pending)) {
+        if (!failed && vacant >= 0 && target_at(now) && now >= retry && (!probe || !pending)) {
             spare_t fresh;
             UNLOCK();
             int rc = spare_spawn(&fresh, now);
@@ -248,7 +261,8 @@ void pty_pool_init(const char *shell, const char *init, size_t init_len) {
     const char *env = getenv("BRIDGE_SPARES");
     long n = env && *env ? strtol(env, NULL, 10) : PTY_POOL_MAX;
     if (n <= 0) return;
-    g_target = n > PTY_POOL_MAX ? PTY_POOL_MAX : (int)n;
+    g_cap = n > PTY_POOL_MAX ? PTY_POOL_MAX : (int)n;
+    g_last_run_ms = -PTY_POOL_IDLE_MS;  // idle until the first RUN
     g_shell = shell;
     memcpy(g_init, init, init_len);
     memcpy(g_init + init_len, MARKER_CMD, sizeof MARKER_CMD - 1);
@@ -264,11 +278,11 @@ void pty_pool_init(const char *shell, const char *init, size_t init_len) {
     if (!pthread_create(&worker, NULL, refill, NULL)) return;
 #endif
     fprintf(stderr, "pty pool: worker unavailable, using cold shells\n");
-    g_target = 0;
+    g_cap = 0;
 }
 
 void pty_pool_shutdown(void) {
-    if (!g_target) return;
+    if (!g_cap) return;
     LOCK();
     stopping = 1;
     SIGNAL();
@@ -279,8 +293,8 @@ void pty_pool_shutdown(void) {
 #else
     pthread_join(worker, NULL);
 #endif
-    for (int i = 0; i < g_target; i++) spare_drop(&g_spares[i]);
-    g_target = 0;
+    for (int i = 0; i < g_cap; i++) spare_drop(&g_spares[i]);
+    g_cap = 0;
 }
 
 size_t pty_pool_cd_prefix(const char *cwd, char *out, size_t cap) {

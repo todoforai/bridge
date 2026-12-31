@@ -70,7 +70,10 @@ static int active_sessions(edge_t *e) {
 }
 static int no_active(edge_t *e) { return active_sessions(e) == 0; }
 static int pool_ready(edge_t *e) { (void)e; return pty_pool_ready_count() > 0; }
-static int pool_full(edge_t *e) { (void)e; return pty_pool_ready_count() >= pty_pool_target(); }
+static int pool_full(edge_t *e) { (void)e; int n = pty_pool_target(); return n && pty_pool_ready_count() == n; }
+
+static int pool_idle(edge_t *e) { (void)e; return !pty_pool_target(); }
+static int never(edge_t *e) { (void)e; return 0; }
 
 static int pump_until(edge_t *e, int (*pred)(edge_t *), int ms) {
     int64_t end = monotonic_ms() + ms;
@@ -81,6 +84,13 @@ static int pump_until(edge_t *e, int (*pred)(edge_t *), int ms) {
         service_sessions(e);
     }
     return pred(e);
+}
+
+// One RUN to completion: raises the pool target.
+static void warm(edge_t *e) {
+    send_run(e, "true", "/tmp");
+    assert(pump_until(e, no_active, 5000));
+    g_step_done = 0;
 }
 
 static int child_count(void) {
@@ -113,24 +123,44 @@ int main(void) {
     size_t in_n = build_init_line(init_line, sizeof init_line);
     unsetenv("BRIDGE_SPARES");
     pty_pool_init(DEFAULT_SHELL, init_line, in_n);
-    CHECK(pty_pool_target() == 12 && pump_until(e, pool_full, 5000), "default: 12 ready");
-    for (int i = 0; i < 13; i++) send_run(e, "read token; echo finished", "/tmp");
-    CHECK(active_sessions(e) == 13, "13 simultaneous sessions without queuing");
-    CHECK(pump_until(e, pool_full, 5000) && active_sessions(e) == 13, "refilled while RUNs still live");
-    for (int i = 0; i < 13; i++) {
+    pump_until(e, never, 1200);
+    CHECK(!pty_pool_target() && child_count() == base_children, "no spares before the first RUN");
+    warm(e);
+    CHECK(pty_pool_target() == 10 && pump_until(e, pool_full, 4000), "first RUN fills to 10");
+    CHECK(child_count() == base_children + 10, "exactly 10 spares alive");
+    for (int i = 0; i < 11; i++) send_run(e, "read token; echo finished", "/tmp");
+    CHECK(active_sessions(e) == 11, "11 simultaneous sessions without queuing");
+    CHECK(pump_until(e, pool_full, 4000) && active_sessions(e) == 11, "refilled while RUNs still live");
+    for (int i = 0; i < 11; i++) {
         session_t *s = &e->sessions[i];
         assert(s->active && s->one_shot);
         for (int j = 0; j < i; j++) assert(strcmp(e->sessions[j].session_id, s->session_id));
         assert(bridge_pty_write_all(&s->pty, "ok\n", 3) == 0);
     }
-    CHECK(pump_until(e, no_active, 5000) && g_step_done == 13, "all 13 one-shots torn down");
-    g_step_done = 0;
+    CHECK(pump_until(e, no_active, 5000) && g_step_done == 11, "all 11 one-shots torn down");
+    CHECK(pump_until(e, pool_idle, PTY_POOL_IDLE_MS + 1000), "pool goes idle");
+    pump_until(e, never, 1500);
+    CHECK(!pty_pool_ready_count() && child_count() == base_children, "idle pool drops to 0 and stays there");
+    warm(e);
+    CHECK(pump_until(e, pool_full, 4000) && pty_pool_ready_count() == 10, "RUN after idle refills to 10");
     pty_pool_shutdown();
     setenv("BRIDGE_SPARES", "0", 1);
     pty_pool_init(DEFAULT_SHELL, init_line, in_n);
-    CHECK(!pty_pool_target() && !pty_pool_ready_count(), "disabled by override");
+    warm(e);
+    pump_until(e, never, 300);
+    CHECK(!pty_pool_target() && child_count() == base_children, "BRIDGE_SPARES=0: RUN leaves no spares");
+    setenv("BRIDGE_SPARES", "3", 1);
+    pty_pool_init(DEFAULT_SHELL, init_line, in_n);
+    warm(e);
+    CHECK(pump_until(e, pool_full, 3000) && child_count() == base_children + 3, "BRIDGE_SPARES=3: fills to 3");
+    pump_until(e, never, PTY_POOL_IDLE_MS * 3 / 5);
+    warm(e);
+    pump_until(e, never, PTY_POOL_IDLE_MS * 3 / 5);
+    CHECK(pump_until(e, pool_full, 1000), "a later RUN extends the warm window");
+    pty_pool_shutdown();
     setenv("BRIDGE_SPARES", "2", 1);
     pty_pool_init(DEFAULT_SHELL, init_line, in_n);
+    warm(e);
     CHECK(pump_until(e, pool_full, 3000) && pty_pool_ready_count() == 2, "pool filled to 2 (ready=%d)", pty_pool_ready_count());
     CHECK(child_count() == base_children + 2, "2 spare shells alive (children=%d base=%d)", child_count(), base_children);
 
@@ -193,7 +223,7 @@ int main(void) {
     CHECK(child_count() == base_children, "shutdown reaps all spares (children=%d base=%d)", child_count(), base_children);
     CHECK(g_errors == 0, "no ERROR frames (%d)", g_errors);
 
-    // A shell that exits before the marker must not trigger a 12-process storm.
+    // A shell that exits before the marker must not trigger a 10-process storm.
     // Fail twice, then become a normal shell without restarting the bridge.
     char probe[] = "/tmp/pool-probe-XXXXXX";
     int fd = mkstemp(probe); assert(fd >= 0);
@@ -205,6 +235,7 @@ int main(void) {
     setenv("BRIDGE_SPARES", "3", 1);
     int64_t start = monotonic_ms();
     pty_pool_init(probe, init_line, in_n);
+    send_run(e, "true", "/tmp");
     CHECK(!pump_until(e, pool_ready, 500), "bad shell does not fill the pool");
     struct stat stats;
     CHECK(!stat(log, &stats) && stats.st_size == 2, "only one initial probe");

@@ -267,11 +267,13 @@ GNU/BSD/macOS userspace; no extra installation needed.
 
 ## Notes
 
-- The bridge keeps 12 single-use PTYs ready by default. Set `BRIDGE_SPARES`
-  to 0–12 before startup (0 disables prewarming). A background worker refills
-  the pool; an empty pool starts a fresh shell immediately. Only an explicit
+- The bridge starts with no spare shells. The first RUN starts a fresh shell
+  and a background worker fills a pool of 10 single-use PTYs for the next ones;
+  after 10 minutes without a RUN the pool drops back to 0. Set `BRIDGE_SPARES`
+  to 0–10 before startup to lower the cap (0 disables prewarming). An empty
+  pool starts a fresh shell immediately. Only an explicit
   `sessionId` can address an existing session. A single shell probes readiness
-  at startup and after a failed launch. Retries wait 1, 2, 4, 8, 16, 30 and
+  on first use and after a failed launch. Retries wait 1, 2, 4, 8, 16, 30 and
   then 60 seconds; a ready prompt restores parallel refill.
 
 - POSIX: if staging a command fails because the temp filesystem is full or

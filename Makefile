@@ -514,7 +514,7 @@ clean:
 .PHONY: test-pool
 test-pool: | build
 	$(CC) -O0 -g -Wall -Wextra -iquote . -I$(CORE)/noise -I$(CORE)/cli -I$(CORE)/login \
-	    -DBRIDGE_VERSION='"test"' -o build/test-pool \
+	    -DBRIDGE_VERSION='"test"' -DPTY_POOL_IDLE_MS=5000 -o build/test-pool \
 	    test/test_pool.c noise_ws.c identity.c identity_server.c cdp_local.c adb_relay.c shell_relay.c shell_cli.c $(WEBFETCH_SRCS) file_server.c subcmd.c tools.c json.c ws.c preview.c preview_ws.c preview_tcp.c jobs.c update.c cloud_ssh.c keep_awake.c \
 	    $(DAEMON_TEST_DEPS) $(CORE)/noise/noise.c $(CORE)/noise/vendor/monocypher.c -lutil -lpthread
 	./build/test-pool
