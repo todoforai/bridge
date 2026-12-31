@@ -261,6 +261,23 @@ static void recv_cap(void) {
     free(e);
 }
 
+// Whole command on one line, escaped: it cannot forge a second log line.
+static void test_cmdlog(edge_t *e) {
+    snprintf(g_cmdlog, sizeof g_cmdlog, "build/test-commands.log");
+    g_cmdlog_on = 1;
+    (void)remove(g_cmdlog);
+    static const char cmd[] = "echo a\n: '2026-01-01 run' \x1b[2J \\ő";
+    run_cmd(e, cmd, sizeof cmd - 1);
+    char got[512] = ""; FILE *f = fopen(g_cmdlog, "rb");
+    size_t n = f ? fread(got, 1, sizeof got - 1, f) : 0;
+    if (f) fclose(f);
+    got[n] = '\0';
+    const char *want = " run todo=- echo a\\n: '2026-01-01 run' \\x1b[2J \\\\ő\n";
+    if (n != 19 + strlen(want) || strcmp(got + 19, want) != 0) { g_fails++; fprintf(stderr, "FAIL cmdlog: %s\n", got); }
+    (void)remove(g_cmdlog);
+    g_cmdlog_on = 0;
+}
+
 int main(void) {
     g_shell = "noise";
     recv_cap();
@@ -288,6 +305,7 @@ int main(void) {
         s->one_shot = 0;
         snprintf(s->session_id, sizeof s->session_id, "%s", TEST_SID);
         suite(e);
+        test_cmdlog(e);
         bridge_pty_close(&s->pty);
         free(e->sessions);
         free(e);

@@ -932,6 +932,78 @@ static void debug_wire(const char *dir, long n, const char *s) {
     fprintf(stderr, "%s (%ld) %.*s\n", dir, n, (int)(n > 512 ? 512 : n), s);
 }
 
+// ── Command log ─────────────────────────────────────────────────────────────
+// Everything the backend has this machine do: one line each on stderr
+// (shortened) and in ~/.todoforai/logs/commands.log (whole, 0600). Always on and
+// never switchable over the wire: a compromised backend must not be able to
+// run commands unseen. Set only by main(), so tests don't write the real log.
+#define CMDLOG_MAX_BYTES (20 * 1024 * 1024)   // then rotated to commands.log.1
+static int  g_cmdlog_on;
+static char g_cmdlog[1024];                   // "" = no usable home: stderr only
+
+static void cmdlog_init(void) {
+    g_cmdlog_on = 1;
+    char *dir = bridge_expand_tilde("~/.todoforai/logs");
+    if (!dir) return;
+#ifdef _WIN32
+    char *slash = strrchr(dir, '/'); *slash = '\0'; _mkdir(dir); *slash = '/'; _mkdir(dir);
+#else
+    char *slash = strrchr(dir, '/'); *slash = '\0'; mkdir(dir, 0700); *slash = '/'; mkdir(dir, 0700);
+#endif
+    int n = snprintf(g_cmdlog, sizeof g_cmdlog, "%s/commands.log", dir);
+    if (n < 0 || (size_t)n >= sizeof g_cmdlog) g_cmdlog[0] = '\0';
+    free(dir);
+}
+
+static void cmdlog_write(const char *line, size_t n) {
+#ifdef _WIN32
+    int fd = _open(g_cmdlog, _O_WRONLY | _O_CREAT | _O_APPEND | _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
+    int ok = fd >= 0 && _write(fd, line, (unsigned)n) == (int)n;
+    long long size = fd >= 0 ? _lseeki64(fd, 0, SEEK_END) : 0;
+    if (fd >= 0) _close(fd);
+#else
+    int fd = open(g_cmdlog, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (fd >= 0) (void)fchmod(fd, 0600);   // also when the file was already there
+    int ok = fd >= 0 && write(fd, line, n) == (ssize_t)n;   // one write: bridges may share the file
+    long long size = fd >= 0 ? (long long)lseek(fd, 0, SEEK_END) : 0;
+    if (fd >= 0) close(fd);
+#endif
+    if (!ok) fprintf(stderr, "warn: cannot write %s: %s\n", g_cmdlog, strerror(errno));
+    if (size > CMDLOG_MAX_BYTES) {
+        char old[sizeof g_cmdlog + 2];
+        snprintf(old, sizeof old, "%s.1", g_cmdlog);
+        (void)remove(old);   // Windows rename() does not replace
+        (void)rename(g_cmdlog, old);
+    }
+}
+
+// `msg` is where the todoId is read from; `what` is escaped onto one line, so
+// it can neither forge a log line nor drive the terminal.
+static void cmdlog(const char *kind, const char *msg, size_t msg_len, const char *what, size_t n) {
+    if (!g_cmdlog_on) return;
+    const char *todo = NULL; size_t tl = 0;
+    if (!json_get_str(msg, msg_len, "todoId", &todo, &tl) || !is_valid_id(todo, tl)) { todo = "-"; tl = 1; }
+    char *line = malloc(n * 4 + 160);
+    if (!line) { fprintf(stderr, "warn: command not logged: out of memory\n"); return; }
+    time_t now = time(NULL);
+    size_t u = strftime(line, 32, "%Y-%m-%d %H:%M:%S", localtime(&now));
+    u += (size_t)sprintf(line + u, " %s todo=%.*s ", kind, (int)tl, todo);
+    size_t body = u;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)what[i];
+        if (c == '\n')                 { line[u++] = '\\'; line[u++] = 'n'; }
+        else if (c == '\\')            { line[u++] = '\\'; line[u++] = '\\'; }
+        else if (c < 32 || c == 127)   u += (size_t)sprintf(line + u, "\\x%02x", c);
+        else                           line[u++] = (char)c;
+    }
+    size_t cut = u - body > 200 ? body + 200 : u;
+    while (cut < u && ((unsigned char)line[cut] & 0xC0) == 0x80) cut--;   // whole UTF-8 characters
+    fprintf(stderr, "▶ %.*s%s\n", (int)cut, line, cut < u ? " …" : "");
+    line[u++] = '\n';
+    if (g_cmdlog[0]) cmdlog_write(line, u);
+    free(line);
+}
+
 static session_t *find_session(edge_t *e, const char *sid, size_t sid_len);
 // A frame for a local `run` client (shell_relay.h): the reply to the frame it just sent, or anything about its session.
 static uint32_t local_route(edge_t *e, const char *s, size_t n) {
@@ -2880,6 +2952,7 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
             return send_error(e, NULL, 0, bid, bid_len, "INVALID_BASE64", "cmdB64 is not valid base64");
         }
         cmd[cmd_len] = '\0';   // b64_decode does not terminate; detached spawn needs a C string
+        cmdlog(e->local_now ? "local-run" : "run", msg, msg_len, cmd, cmd_len);
 
         // `detached`: fire-and-forget, no PTY, no session slot. The command is
         // launched outside every lifetime the bridge manages (one-shot
@@ -3629,6 +3702,11 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
             return has_rid ? send_req_error(e, sid, sid_len, rid, rid_len, "INVALID_BASE64", "data is not valid base64")
                            : send_error(e, sid, sid_len, NULL, 0, "INVALID_BASE64", "data is not valid base64");
 
+        // Size only: typed input may be a password, and echo is off on every RUN.
+        if (dec_len > 0) {
+            char what[96]; int wn = snprintf(what, sizeof what, "%zu bytes to session %s", dec_len, s->session_id);
+            cmdlog("input", msg, msg_len, what, (size_t)wn);
+        }
         // Empty data = peek: nothing is written, the step is only re-armed.
         if (dec_len > 0 && bridge_pty_write_input(&s->pty, decoded, dec_len) != 0) {
             fprintf(stderr, "PTY write error\n");
@@ -3711,6 +3789,13 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
         const char *args = NULL; size_t args_len = 0;
         json_get_obj(payload, payload_len, "args", &args, &args_len);
 
+        const char *target = NULL; size_t target_len = 0;
+        if (args && json_get_str(args, args_len, "path", &target, &target_len)) {   // file read / write / grant
+            char kind[32] = "call";   // "call:" keeps a function named "run" from posing as a command
+            if (is_valid_id(fn, fn_len)) snprintf(kind, sizeof kind, "call:%.*s", (int)(fn_len < 26 ? fn_len : 26), fn);
+            cmdlog(kind, payload, payload_len, target, target_len);
+        }
+
         if (fn_len == 10 && memcmp(fn, "scan_tools", 10) == 0) {
             // args = {"entries": "<line-oriented base64 catalog>"}.
             // json_get_str_decoded works on any object substring, so we can
@@ -3734,6 +3819,7 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
                                          "scan_tools: malformed args.entries");
                 return 0;
             }
+            cmdlog("call:scan_tools", payload, payload_len, buf, entries_len);   // probe commands, base64 per field
             // The scan shells out to ~57 tools (seconds of wall time), so it
             // runs off-loop; the result comes back through jobs_poll. One at a
             // time: the backend only ever scans on connect or explicit request.
@@ -5328,6 +5414,7 @@ int bridge_main(int argc, char **argv) {
 
     // Show 8-char device id prefix so the trailing "..." reads as "connecting…"
     // rather than "id truncated". Full id is in ~/.config/todoforai/credentials.json.
+    cmdlog_init();
     fprintf(stderr, "Connecting to %s:%u (device: %.8s…, bridge %s) ...\n",
             host, (unsigned)port, saved_creds.device_id, BRIDGE_VERSION);
 #ifndef _WIN32

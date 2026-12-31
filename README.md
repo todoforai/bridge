@@ -46,6 +46,17 @@ the shared c-core login helper). Then the v2 multi-session protocol:
 
 Server side: `backend/src/api/ws/handlers/BridgeHandler.ts`.
 
+## Command log
+
+Every command, file access and typed input the backend sends is logged on the
+machine itself: shortened on stderr (terminal / `journalctl --user -u todoforai-bridge`),
+whole in `~/.todoforai/logs/commands.log` (0600, rotated at 20 MB). Always on; the
+backend cannot turn it off. Typed input is logged by size only (it may be a
+password), tool-scan probe commands as the base64 catalog they arrive in. Not logged:
+preview traffic to local ports and adb relay data. Commands are not redacted, so inline secrets end up in the log. A command
+running as the same user can edit the file; send the journal off the machine if you
+need proof that survives that.
+
 ## Layout
 
 | File                  | Purpose                                              |
