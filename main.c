@@ -978,7 +978,8 @@ static void cmdlog_write(const char *line, size_t n) {
 }
 
 // `msg` is where the todoId is read from; `what` is escaped onto one line, so
-// it can neither forge a log line nor drive the terminal.
+// it can neither forge a log line nor drive the terminal. Device tokens (dst_…, in
+// front of every agent command) keep only their first 6 digits.
 static void cmdlog(const char *kind, const char *msg, size_t msg_len, const char *what, size_t n) {
     if (!g_cmdlog_on) return;
     const char *todo = NULL; size_t tl = 0;
@@ -995,6 +996,11 @@ static void cmdlog(const char *kind, const char *msg, size_t msg_len, const char
         else if (c == '\\')            { line[u++] = '\\'; line[u++] = '\\'; }
         else if (c < 32 || c == 127)   u += (size_t)sprintf(line + u, "\\x%02x", c);
         else                           line[u++] = (char)c;
+        if (c == '_' && i >= 3 && memcmp(what + i - 3, "dst", 3) == 0) {
+            size_t hex = 0;
+            while (i + 1 + hex < n && isxdigit((unsigned char)what[i + 1 + hex])) hex++;
+            if (hex >= 32) { memcpy(line + u, what + i + 1, 6); memcpy(line + u + 6, "***", 3); u += 9; i += hex; }
+        }
     }
     size_t cut = u - body > 200 ? body + 200 : u;
     while (cut < u && ((unsigned char)line[cut] & 0xC0) == 0x80) cut--;   // whole UTF-8 characters
