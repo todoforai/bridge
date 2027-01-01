@@ -86,14 +86,14 @@ void bridge_pair_commit(const uint8_t nb[PAIR_NONCE], uint8_t out[32]) {
 }
 
 void bridge_pair_code(const char *device_id, const char *kind, const uint8_t pub[32],
-                      const uint8_t nb[PAIR_NONCE], const uint8_t np[PAIR_NONCE], char code[8]) {
+                      const uint8_t nb[PAIR_NONCE], const uint8_t np[PAIR_NONCE], char code[PAIR_CODE + 1]) {
     uint8_t h[64], who[160], keys[32 + 2 * PAIR_NONCE];
     int n = snprintf((char *)who, sizeof who, "%s%c%s", device_id, 0, kind);
     if (n < 0 || n >= (int)sizeof who) n = sizeof who - 1;
     memcpy(keys, pub, 32); memcpy(keys + 32, nb, PAIR_NONCE); memcpy(keys + 32 + PAIR_NONCE, np, PAIR_NONCE);
     sha_parts(h, "todoforai-pair-code-v1", who, (size_t)n + 1, keys, sizeof keys);
-    uint32_t v = (uint32_t)h[0] << 24 | (uint32_t)h[1] << 16 | (uint32_t)h[2] << 8 | h[3];
-    snprintf(code, 8, "%06u", (unsigned)(v % 1000000u));
+    for (int i = 0; i < PAIR_CODE; i++) code[i] = PAIR_ALPHABET[h[i] & 31];
+    code[PAIR_CODE] = 0;
 }
 
 static const gkey_t *find_key(const char *kid) {
@@ -349,7 +349,7 @@ int cmd_trust(int argc, char **argv) {
         printf("\nWith trusted keys the backend may act on this machine only while a grant\n"
                "signed by one of them is live, so a breached backend alone cannot run\n"
                "anything here. Keys belong to your own devices: `pair` fetches one from\n"
-               "your phone and shows a 6-digit code to compare with the phone's.\n\n"
+               "your phone and shows an 8-character code to compare with the phone's.\n\n"
                "  mode log       allow everything, report what enforce would refuse\n"
                "  mode enforce   refuse without a live grant\n"
                "Delete the file to switch grants off.\n");
