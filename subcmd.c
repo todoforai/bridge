@@ -403,7 +403,7 @@ int cmd_trust_pair(int argc, char **argv) {
     bridge_pair_code(creds.device_id, kind, pub, nb, np, code);
 
     char ans[8];
-    printf("\n  %s\n\n%s (%s) must show the same code.\nPress Enter if it does, or type n: ", code, label[0] ? label : "Your device", kind);
+    printf("\n  %.3s %s\n\n%s (%s) must show the same code.\nPress Enter if it does, or type n: ", code, code + 3, label[0] ? label : "Your device", kind);
     fflush(stdout);
     if (!fgets(ans, sizeof ans, stdin) || (ans[0] != '\n' && ans[0] != 'y' && ans[0] != 'Y')) { printf("not paired\n"); return 1; }
     const char *why = bridge_grant_trust(pub, kind, label);
