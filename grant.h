@@ -63,7 +63,27 @@ const char *bridge_grant_accept(const char *tok, size_t tok_len, const char *dev
 // Re-reads the key file at most once a second.
 int bridge_grant_live(int64_t now_s);
 
+// Trust a key as `trust add -y` does and print the list. NULL = trusted.
+const char *bridge_grant_trust(const uint8_t pub[32], const char *kind, const char *label);
+
+// Pairing: how a device's key gets here through a backend that may be
+// breached (`trust pair`, subcmd.c). Short codes cannot be compared naively:
+// the relay would grind a key of its own until the 6 digits match. So:
+//   1. machine → commit = H(Nb)            (Nb: 16 random bytes, kept secret)
+//   2. device  → its public key, kind, Np  (16 random bytes)
+//   3. machine → Nb
+// and both show code = H(device id, kind, key, Nb, Np) mod 10^6. A relay
+// that swaps the key had to choose it before step 3 and had to fix the
+// phone's view of Nb in step 1, so the two codes match by luck only: one in
+// a million. The person at the machine compares and confirms.
+#define PAIR_NONCE 16
+void bridge_pair_commit(const uint8_t nb[PAIR_NONCE], uint8_t out[32]);
+void bridge_pair_code(const char *device_id, const char *kind, const uint8_t pub[32],
+                      const uint8_t nb[PAIR_NONCE], const uint8_t np[PAIR_NONCE], char code[8]);
+// On the wire every pairing value is lowercase hex.
+
 // `todoforai-bridge trust add PUBKEY | remove KID | list | mode log|enforce`
+// (`trust pair` is cmd_trust_pair, subcmd.c: it needs the network.)
 int cmd_trust(int argc, char **argv);
 
 #endif

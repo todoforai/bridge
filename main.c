@@ -5280,6 +5280,7 @@ int bridge_main(int argc, char **argv) {
         return cmd_policy(argc - 1, argv + 1);
     }
     if (argc >= 2 && strcmp(argv[1], "trust") == 0) {
+        if (argc >= 3 && strcmp(argv[2], "pair") == 0) return cmd_trust_pair(argc - 2, argv + 2);
         return cmd_trust(argc - 1, argv + 1);
     }
     // `--update` is accepted as an alias: it's the first thing people try.

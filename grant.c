@@ -71,6 +71,34 @@ static void key_ident(const uint8_t pub[32], char kid[24], char code[8]) {
     if (code) snprintf(code, 8, "%06u", (unsigned)(v % 1000000u));
 }
 
+// ── pairing maths (grant.h) ────────────────────────────────────────────────
+
+static void sha_parts(uint8_t h[64], const char *tag, const void *a, size_t an, const void *b, size_t bn) {
+    crypto_sha512_ctx c;
+    crypto_sha512_init(&c);
+    crypto_sha512_update(&c, (const uint8_t *)tag, strlen(tag) + 1);   // NUL keeps the domains apart
+    crypto_sha512_update(&c, a, an);
+    crypto_sha512_update(&c, b, bn);
+    crypto_sha512_final(&c, h);
+}
+
+void bridge_pair_commit(const uint8_t nb[PAIR_NONCE], uint8_t out[32]) {
+    uint8_t h[64];
+    sha_parts(h, "todoforai-pair-commit-v1", nb, PAIR_NONCE, NULL, 0);
+    memcpy(out, h, 32);
+}
+
+void bridge_pair_code(const char *device_id, const char *kind, const uint8_t pub[32],
+                      const uint8_t nb[PAIR_NONCE], const uint8_t np[PAIR_NONCE], char code[8]) {
+    uint8_t h[64], who[160], keys[32 + 2 * PAIR_NONCE];
+    int n = snprintf((char *)who, sizeof who, "%s%c%s", device_id, 0, kind);
+    if (n < 0 || n >= (int)sizeof who) n = sizeof who - 1;
+    memcpy(keys, pub, 32); memcpy(keys + 32, nb, PAIR_NONCE); memcpy(keys + 32 + PAIR_NONCE, np, PAIR_NONCE);
+    sha_parts(h, "todoforai-pair-code-v1", who, (size_t)n + 1, keys, sizeof keys);
+    uint32_t v = (uint32_t)h[0] << 24 | (uint32_t)h[1] << 16 | (uint32_t)h[2] << 8 | h[3];
+    snprintf(code, 8, "%06u", (unsigned)(v % 1000000u));
+}
+
 static const gkey_t *find_key(const char *kid) {
     for (int i = 0; i < G.n; i++) if (strcmp(G.keys[i].kid, kid) == 0) return &G.keys[i];
     return NULL;
@@ -286,16 +314,45 @@ static void list(void) {
     }
 }
 
+static int usable(void) {
+    if (G.err[0]) { fprintf(stderr, "error: %s is unusable: %s\n", G.path, G.err); return 0; }
+    if (G.path[0] && !strncmp(G.path, "/etc/", 5)) {
+        fprintf(stderr, "error: keys are managed in %s; edit that file\n", G.path); return 0;
+    }
+    return 1;
+}
+
+const char *bridge_grant_trust(const uint8_t pub[32], const char *kind, const char *label) {
+    gkey_t k; memset(&k, 0, sizeof k);
+    bridge_grant_load();
+    if (!usable()) return "the key file is not writable here";
+    if (!valid_kind(kind) || strlen(label) >= sizeof k.label) return "bad kind or label";
+    memcpy(k.pub, pub, 32);
+    key_ident(k.pub, k.kid, NULL);
+    snprintf(k.kind, sizeof k.kind, "%s", kind);
+    snprintf(k.label, sizeof k.label, "%s", label);
+    if (!find_key(k.kid)) {
+        if (G.n >= GRANT_MAX_KEYS) return "too many keys";
+        if (G.mode == GRANT_OFF) G.mode = GRANT_LOG;      // first key: observe before refusing
+        G.keys[G.n++] = k;
+        if (save() != 0) return "cannot write " FILE_NAME;
+    }
+    list();
+    printf("a running bridge picks this up within a second\n");
+    return NULL;
+}
+
 int cmd_trust(int argc, char **argv) {
     static const char *USAGE =
-        "Usage: todoforai-bridge trust add PUBKEY [--kind mobile|web|desktop|cli] [--label TEXT] [-y]\n"
+        "Usage: todoforai-bridge trust pair\n"
+        "                              add PUBKEY [--kind mobile|web|desktop|cli] [--label TEXT] [-y]\n"
         "                              remove KID | list | mode log|enforce\n";
     if (argc < 2 || !strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) {
         fputs(USAGE, stdout);
         printf("\nWith trusted keys the backend may act on this machine only while a grant\n"
                "signed by one of them is live, so a breached backend alone cannot run\n"
-               "anything here. Keys belong to your own devices; compare the 6-digit code\n"
-               "shown here with the one on that device before adding.\n\n"
+               "anything here. Keys belong to your own devices: `pair` fetches one from\n"
+               "your phone and shows a 6-digit code to compare with the phone's.\n\n"
                "  mode log       allow everything, report what enforce would refuse\n"
                "  mode enforce   refuse without a live grant\n"
                "Delete the file to switch grants off.\n");
@@ -307,10 +364,7 @@ int cmd_trust(int argc, char **argv) {
         if (G.err[0]) { fprintf(stderr, "error: %s is unusable: %s\n", G.path, G.err); return 1; }
         list(); return 0;
     }
-    if (G.err[0]) { fprintf(stderr, "error: %s is unusable: %s\n", G.path, G.err); return 1; }
-    if (G.path[0] && !strncmp(G.path, "/etc/", 5)) {
-        fprintf(stderr, "error: keys are managed in %s; edit that file\n", G.path); return 1;
-    }
+    if (!usable()) return 1;
 
     if (!strcmp(sub, "add")) {
         const char *pub_s = NULL, *kind = "mobile", *label = ""; int yes = 0;
@@ -330,16 +384,15 @@ int cmd_trust(int argc, char **argv) {
         key_ident(k.pub, k.kid, code);
         snprintf(k.kind, sizeof k.kind, "%s", kind);
         snprintf(k.label, sizeof k.label, "%s", label);
-        if (find_key(k.kid)) { printf("%s is already trusted\n", k.kid); return 0; }
-        if (G.n >= GRANT_MAX_KEYS) { fprintf(stderr, "error: at most %d keys\n", GRANT_MAX_KEYS); return 1; }
         printf("key %s (%s)  code %s\n", k.kid, kind, code);
-        if (!yes) {
+        if (!yes && !find_key(k.kid)) {
             char ans[8];
             printf("Same code on your device? Trust this key [y/N]: "); fflush(stdout);
             if (!fgets(ans, sizeof ans, stdin) || (ans[0] != 'y' && ans[0] != 'Y')) { printf("not added\n"); return 1; }
         }
-        if (G.mode == GRANT_OFF) G.mode = GRANT_LOG;      // first key: observe before refusing
-        G.keys[G.n++] = k;
+        const char *why = bridge_grant_trust(k.pub, kind, label);
+        if (why) { fprintf(stderr, "error: %s\n", why); return 1; }
+        return 0;
     } else if (!strcmp(sub, "remove") && argc == 3) {
         int at = -1;
         for (int i = 0; i < G.n; i++) if (!strcmp(G.keys[i].kid, argv[2])) at = i;

@@ -17,6 +17,7 @@
 
 #define LOGIN_IMPLEMENTATION
 #include "login.h"
+#include "grant.h"
 
 // --host / --port / --ttl are dev flags, parsed but omitted from help.
 const char *USAGE_MAIN = "";
@@ -302,6 +303,114 @@ int cmd_enroll(int argc, char **argv) {
     printf("%s\n", token);
     fprintf(stderr, "\n\033[2mRun on the new host:\033[0m\n");
     fprintf(stderr, "  todoforai-bridge login --token %s\n", token);
+    return 0;
+}
+
+// ── trust pair subcommand ───────────────────────────────────────────────────
+// The exchange and why it resists a breached backend: grant.h, "Pairing".
+
+// What the backend sends is shown in a terminal and the backend may be hostile: printable ASCII only.
+static void plain(char *s) {
+    for (; *s; s++) if ((unsigned char)*s < 0x20 || (unsigned char)*s > 0x7e) *s = '?';
+}
+
+static int pair_rpc(const char *addr, const login_credentials_t *c, const char *type,
+                    const char *extra, char *resp, size_t cap) {
+    uint8_t id_bytes[4]; char id_hex[9], req[1024], dev[300], sec[300];
+    noise_random(id_bytes, 4);
+    login_hex_encode(id_hex, id_bytes, 4);
+    if (json_escape_buf(dev, sizeof dev, c->device_id) != 0 || json_escape_buf(sec, sizeof sec, c->device_secret) != 0) return -1;
+    int n = snprintf(req, sizeof req, "{\"id\":\"%s\",\"type\":\"%s\",\"payload\":{\"deviceId\":\"%s\",\"secret\":\"%s\"%s}}",
+                     id_hex, type, dev, sec, extra);
+    if (n < 0 || (size_t)n >= sizeof req) return -1;
+    if (login_oneshot_rpc(addr, c->backend_pubkey, req, (size_t)n, resp, cap, NULL) < 0) {
+        fprintf(stderr, "error: cannot reach the backend\n"); return -1;
+    }
+    if (json_envelope_is_error(resp)) {
+        char msg[256];
+        json_find_string(resp, "message", msg, sizeof msg);
+        plain(msg);
+        fprintf(stderr, "error: %s\n", msg[0] ? msg : "the backend refused");
+        return -1;
+    }
+    return 0;
+}
+
+int cmd_trust_pair(int argc, char **argv) {
+    static const char *USAGE = "trust pair";
+    const char *host = NULL, *port_s = NULL, *profile = NULL;
+    ko_longopt_t longopts[] = {
+        { "help", ko_no_argument, 'h' }, { "host", ko_required_argument, 'H' },
+        { "port", ko_required_argument, 'p' }, { "profile", ko_required_argument, 'P' }, { 0, 0, 0 }
+    };
+    ketopt_t opt = KETOPT_INIT;
+    int c;
+    while ((c = ketopt(&opt, argc, argv, 1, "hH:p:P:", longopts)) >= 0) {
+        if      (c == 'h') { cli_usage(stdout, "todoforai-bridge", USAGE); return 0; }
+        else if (c == 'H') host = opt.arg;
+        else if (c == 'p') port_s = opt.arg;
+        else if (c == 'P') profile = opt.arg;
+        else cli_parse_error("todoforai-bridge", USAGE, argc, argv, &opt, c);
+    }
+    if (bridge_select_profile(profile, host) < 0) return 2;
+
+    login_credentials_t creds;
+    memset(&creds, 0, sizeof creds);
+    if (login_load_credentials(&creds) < 0 || !creds.device_id[0] || !creds.device_secret[0] || !creds.backend_pubkey[0]) {
+        fprintf(stderr, "error: this machine is not signed in. Run `todoforai-bridge login` first.\n");
+        return 1;
+    }
+    char addr[280];
+    resolve_backend_addr(host, port_s, addr, sizeof addr);
+
+    uint8_t nb[PAIR_NONCE], np[PAIR_NONCE], pub[32];
+    uint8_t commit[32];
+    char commit_s[65], extra[160];
+    static char resp[LOGIN_CONFIG_MAX];
+    if (noise_random(nb, sizeof nb) != 0) { fprintf(stderr, "error: no randomness\n"); return 1; }
+    bridge_pair_commit(nb, commit);
+    login_hex_encode(commit_s, commit, sizeof commit);
+    snprintf(extra, sizeof extra, ",\"commit\":\"%s\"", commit_s);
+    if (pair_rpc(addr, &creds, "cli.pair.init", extra, resp, sizeof resp) < 0) return 1;
+
+    printf("Open TODO for AI on your phone: Settings, Pair with a machine.\nWaiting for it (5 minutes)...\n");
+    fflush(stdout);
+    char pub_s[80] = "", np_s[40] = "", kind[16] = "", label[128] = "";
+    for (int i = 0; i < 150 && !pub_s[0]; i++) {
+        login_sleep_ms(2000);
+        if (pair_rpc(addr, &creds, "cli.pair.poll", "", resp, sizeof resp) < 0) return 1;
+        json_find_string(resp, "pub", pub_s, sizeof pub_s);
+    }
+    if (!pub_s[0]) { fprintf(stderr, "error: no phone answered\n"); return 1; }
+    json_find_string(resp, "nonce", np_s, sizeof np_s);
+    json_find_string(resp, "kind",  kind, sizeof kind);
+    json_find_string(resp, "label", label, sizeof label);
+    if (strlen(pub_s) != 64 || login_hex_decode(pub, sizeof pub, pub_s) < 0 ||
+        strlen(np_s) != 2 * PAIR_NONCE || login_hex_decode(np, sizeof np, np_s) < 0) {
+        fprintf(stderr, "error: the answer was malformed\n"); return 1;
+    }
+    static const char *const KINDS[] = { "mobile", "web", "desktop", "cli" };
+    int known = 0;
+    for (size_t i = 0; i < sizeof KINDS / sizeof *KINDS; i++) known |= !strcmp(kind, KINDS[i]);
+    if (!known) { fprintf(stderr, "error: the answer was malformed\n"); return 1; }
+    plain(label);
+
+    // Only now, with the key fixed, does the nonce leave this machine.
+    char nb_s[2 * PAIR_NONCE + 1], code[8];
+    login_hex_encode(nb_s, nb, sizeof nb);
+    snprintf(extra, sizeof extra, ",\"nonce\":\"%s\"", nb_s);
+    if (pair_rpc(addr, &creds, "cli.pair.reveal", extra, resp, sizeof resp) < 0) return 1;
+    bridge_pair_code(creds.device_id, kind, pub, nb, np, code);
+
+    char ans[8];
+    printf("\n  %s\n\n%s (%s) must show the same code.\nPress Enter if it does, or type n: ", code, label[0] ? label : "Your device", kind);
+    fflush(stdout);
+    if (!fgets(ans, sizeof ans, stdin) || (ans[0] != '\n' && ans[0] != 'y' && ans[0] != 'Y')) { printf("not paired\n"); return 1; }
+    const char *why = bridge_grant_trust(pub, kind, label);
+    if (why) { fprintf(stderr, "error: %s\n", why); return 1; }
+    if (bridge_grant_mode() != GRANT_ENFORCE)
+        printf("\nMode is log: nothing is refused yet, the bridge only reports what it would refuse.\n"
+               "Once your phone's grants arrive as expected, turn protection on:\n  todoforai-bridge trust mode enforce\n");
     return 0;
 }
 

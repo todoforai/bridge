@@ -19,6 +19,7 @@ int  bridge_login_run(const char *device_name, const char *token,
                       const char *host, const char *port_s);
 int  cmd_logout(int argc, char **argv);
 int  cmd_enroll(int argc, char **argv);
+int  cmd_trust_pair(int argc, char **argv);   // grant.h, "Pairing"
 int  cmd_whoami(int argc, char **argv);
 // `<bridge> __adb connect|pair|disconnect …` (adb() shim target).
 int  cmd_adb(int argc, char **argv);

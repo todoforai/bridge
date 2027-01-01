@@ -48,6 +48,9 @@ static void mint(char *tok, size_t cap, const uint8_t sk[64], const char *kid, c
 }
 #define ACCEPT(t, now) bridge_grant_accept((t), strlen(t), "dev_me", (now))
 
+#define PAIR_VEC_COMMIT "f702cdf1bf72bebee09fbe0127e88241b370d9f38fdb3056dc273d03af6eeeae"
+#define PAIR_VEC_CODE   "747879"
+
 int main(void) {
     char t[512];
     snprintf(t, sizeof t, "/tmp/bridge-granttest.XXXXXX");
@@ -153,6 +156,25 @@ int main(void) {
     { char *a[] = { "trust", "remove", kid }; CHECK(cmd_trust(3, a) == 0, "remove"); }
     { char *a[] = { "trust", "mode", "log" }; cmd_trust(3, a); }
     { char *a[] = { "trust", "mode", "enforce" }; CHECK(cmd_trust(3, a) == 1, "enforce without keys refused"); }
+
+    // A grant exactly as the phone app signs it (mobile src/lib/grantCrypto.test.ts holds the same token).
+    { char *a[] = { "trust", "add", "ebVWLo_mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ", "-y" }; cmd_trust(4, a); }
+    bridge_grant_load();
+    CHECK(ACCEPT("eyJ2IjoxLCJqdGkiOiJncnRfcGhvbmUiLCJraWQiOiJrZXlfN2I2YTE0MDVlNDdiIiwiZGV2aWNlcyI6WyJkZXZfbWUiXSwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDA2MDB9.NhDOHlfNZeuUrAJADsYysN3eJjh9U12WGXPRHFy1qt3rCykmaT85O8iOVNXVjn7tN_VNrRiUbYxDoq8f38gsAQ", 1800000000) == NULL, "a grant signed by the phone app verifies");
+
+    // Pairing: fixed vector, the same one the phone's test uses.
+    { uint8_t nb[16], np[16], pub[32], c[32]; char code[8], other[8], hex[65];
+      for (int i = 0; i < 16; i++) { nb[i] = (uint8_t)i; np[i] = (uint8_t)(0xf0 + i); }
+      for (int i = 0; i < 32; i++) pub[i] = (uint8_t)(0x40 + i);
+      bridge_pair_commit(nb, c);
+      for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", c[i]);
+      bridge_pair_code("dev_me", "mobile", pub, nb, np, code);
+      printf("  pair vector: commit %s code %s\n", hex, code);
+      CHECK(!strcmp(hex, PAIR_VEC_COMMIT) && !strcmp(code, PAIR_VEC_CODE), "pairing vector");
+      pub[0] ^= 1; bridge_pair_code("dev_me", "mobile", pub, nb, np, other); pub[0] ^= 1;
+      CHECK(strcmp(code, other), "another key, another code");
+      bridge_pair_code("dev_me", "web", pub, nb, np, other);
+      CHECK(strcmp(code, other), "another kind, another code"); }
 
     printf("%s\n", fails ? "FAILED" : "all ok");
     return fails ? 1 : 0;
