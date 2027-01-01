@@ -61,14 +61,11 @@ static void b64url_encode(const uint8_t *in, size_t n, char *out, size_t cap) {
     for (size_t i = 0; i < m; i++) out[i] = out[i] == '+' ? '-' : out[i] == '/' ? '_' : out[i];
 }
 
-// kid and the 6-digit comparison code both come from SHA-512(pub), so two
-// screens showing the same code are looking at the same key.
-static void key_ident(const uint8_t pub[32], char kid[24], char code[8]) {
+// A key's name, from SHA-512(pub): the same name is the same key.
+static void key_ident(const uint8_t pub[32], char kid[24]) {
     uint8_t h[64];
     crypto_sha512(h, pub, 32);
     snprintf(kid, 24, "key_%02x%02x%02x%02x%02x%02x", h[0], h[1], h[2], h[3], h[4], h[5]);
-    uint32_t v = (uint32_t)h[8] << 24 | (uint32_t)h[9] << 16 | (uint32_t)h[10] << 8 | h[11];
-    if (code) snprintf(code, 8, "%06u", (unsigned)(v % 1000000u));
 }
 
 // ── pairing maths (grant.h) ────────────────────────────────────────────────
@@ -137,7 +134,7 @@ static void parse(const char *buf, size_t len) {
             set_broken("key entry with a bad \"kind\""); return;
         }
         if (!json_get_str_decoded(v, vl, "label", k->label, sizeof k->label, &x)) k->label[0] = '\0';
-        key_ident(k->pub, k->kid, NULL);
+        key_ident(k->pub, k->kid);
         G.n++;
     }
     if (r < 0) set_broken("malformed \"keys\" array");
@@ -308,9 +305,9 @@ static void list(void) {
     if (G.mode == GRANT_OFF) { printf("no trusted keys: the backend needs no grant on this machine\n"); return; }
     printf("%s (mode: %s)\n", G.path, G.mode == GRANT_ENFORCE ? "enforce" : "log");
     for (int i = 0; i < G.n; i++) {
-        char kid[24], code[8];
-        key_ident(G.keys[i].pub, kid, code);
-        printf("  %s  %-7s  code %s  %s\n", kid, G.keys[i].kind, code, G.keys[i].label);
+        char kid[24];
+        key_ident(G.keys[i].pub, kid);
+        printf("  %s  %-7s  %s\n", kid, G.keys[i].kind, G.keys[i].label);
     }
 }
 
@@ -328,7 +325,7 @@ const char *bridge_grant_trust(const uint8_t pub[32], const char *kind, const ch
     if (!usable()) return "the key file is not writable here";
     if (!valid_kind(kind) || strlen(label) >= sizeof k.label) return "bad kind or label";
     memcpy(k.pub, pub, 32);
-    key_ident(k.pub, k.kid, NULL);
+    key_ident(k.pub, k.kid);
     snprintf(k.kind, sizeof k.kind, "%s", kind);
     snprintf(k.label, sizeof k.label, "%s", label);
     if (!find_key(k.kid)) {
@@ -380,14 +377,13 @@ int cmd_trust(int argc, char **argv) {
             fprintf(stderr, "error: PUBKEY must be a base64url Ed25519 public key (32 bytes)\n"); return 2;
         }
         if (!valid_kind(kind) || strlen(label) >= sizeof k.label) { fputs(USAGE, stderr); return 2; }
-        char code[8];
-        key_ident(k.pub, k.kid, code);
+        key_ident(k.pub, k.kid);
         snprintf(k.kind, sizeof k.kind, "%s", kind);
         snprintf(k.label, sizeof k.label, "%s", label);
-        printf("key %s (%s)  code %s\n", k.kid, kind, code);
+        printf("key %s (%s)\n", k.kid, kind);
         if (!yes && !find_key(k.kid)) {
             char ans[8];
-            printf("Same code on your device? Trust this key [y/N]: "); fflush(stdout);
+            printf("Trust this key [y/N]: "); fflush(stdout);
             if (!fgets(ans, sizeof ans, stdin) || (ans[0] != 'y' && ans[0] != 'Y')) { printf("not added\n"); return 1; }
         }
         const char *why = bridge_grant_trust(k.pub, kind, label);
