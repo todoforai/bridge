@@ -2945,18 +2945,38 @@ static int grant_gate(edge_t *e, const char *type, size_t type_len, const char *
         } else held++;
         return 1;
     }
-    const char *payload = NULL, *rid = NULL, *aid = NULL, *eid = NULL;
-    size_t payload_len = 0, rid_len = 0, aid_len = 0, eid_len = 0;
-    if (json_get_obj(msg, msg_len, "payload", &payload, &payload_len) &&
+    const char *payload = NULL, *rid = NULL, *aid = NULL, *eid = NULL, *sid = NULL;
+    size_t payload_len = 0, rid_len = 0, aid_len = 0, eid_len = 0, sid_len = 0;
+    int has_payload = json_get_obj(msg, msg_len, "payload", &payload, &payload_len);
+    if (has_payload &&
         json_get_str(payload, payload_len, "requestId", &rid, &rid_len) && rid_len > 0 &&
         type_len > 14 && memcmp(type, "FUNCTION_CALL_", 14) == 0) {
         json_get_str(payload, payload_len, "agentId", &aid, &aid_len);
         json_get_str(payload, payload_len, "edgeId", &eid, &eid_len);
         send_function_call_error(e, rid, rid_len, aid, aid_len, eid, eid_len, WHY);
+    } else if (has_payload && type_len == 20 && memcmp(type, "preview:http_request", 20) == 0 &&
+               json_get_str(payload, payload_len, "requestId", &rid, &rid_len) && is_valid_id(rid, rid_len)) {
+        send_req_error(e, NULL, 0, rid, rid_len, "GRANT_REQUIRED", WHY + 16);
+    } else if (has_payload &&
+               ((type_len == 16 && memcmp(type, "preview:tcp_open", 16) == 0) ||
+                (type_len == 15 && memcmp(type, "preview:ws_open", 15) == 0)) &&
+               json_get_str(payload, payload_len, "streamId", &rid, &rid_len) && is_valid_id(rid, rid_len)) {
+        const char *reply_type = (type_len == 16) ? "preview:tcp_opened" : "preview:ws_opened";
+        char buf[512]; size_t u = 0;
+        if (json_emit_raw(buf, sizeof buf, &u, "{\"type\":", 8) == 0 &&
+            json_emit_str(buf, sizeof buf, &u, reply_type, -1) == 0 &&
+            json_emit_raw(buf, sizeof buf, &u, ",\"payload\":{\"streamId\":", 23) == 0 &&
+            json_emit_str(buf, sizeof buf, &u, rid, (long)rid_len) == 0 &&
+            json_emit_raw(buf, sizeof buf, &u, ",\"error\":", 9) == 0 &&
+            json_emit_str(buf, sizeof buf, &u, WHY, -1) == 0 &&
+            json_emit_raw(buf, sizeof buf, &u, "}}", 2) == 0) {
+            (void)send_json(e, buf, u);
+        }
     } else if (!bid && json_get_str(msg, msg_len, "requestId", &rid, &rid_len) && is_valid_id(rid, rid_len)) {
         send_req_error(e, NULL, 0, rid, rid_len, "GRANT_REQUIRED", WHY + 16);
     } else {
-        send_error(e, NULL, 0, bid, bid_len, "GRANT_REQUIRED", WHY + 16);
+        int has_sid = !bid && json_get_str(msg, msg_len, "sessionId", &sid, &sid_len) && is_valid_id(sid, sid_len);
+        send_error(e, has_sid ? sid : NULL, sid_len, bid, bid_len, "GRANT_REQUIRED", WHY + 16);
     }
     return 0;
 }
@@ -4611,7 +4631,8 @@ static void on_ws_msg(uint8_t op, const uint8_t *data, size_t len, void *ctx) {
         if (json_emit_raw(auth, sizeof auth, &u, "{", 1) < 0 ||
             jfield_str(auth, sizeof auth, &u, "type", "auth", -1, 0) < 0 ||
             (e->session_token
-                ? (jfield_str(auth, sizeof auth, &u, "sessionToken", e->session_token, -1, 1) < 0)
+                ? (jfield_str(auth, sizeof auth, &u, "sessionToken", e->session_token, -1, 1) < 0 ||
+                   (e->device_id && e->device_id[0] && jfield_str(auth, sizeof auth, &u, "deviceId", e->device_id, -1, 1) < 0))
                 : (jfield_str(auth, sizeof auth, &u, "deviceId", e->device_id, -1, 1) < 0 ||
                    jfield_str(auth, sizeof auth, &u, "secret", e->device_secret, -1, 1) < 0)) ||
             (e->mayfly &&

@@ -73,6 +73,14 @@ int main(void) {
     feed(e, BLOCK_F); CHECK(last_has("GRANT_REQUIRED") && last_has("\"blockId\":\"b1\""), "run refused, names its block");
     feed(e, RUN_F);   CHECK(last_has("GRANT_REQUIRED") && last_has("\"requestId\":\"rq1\""), "input refused, names its request");
     feed(e, CALL_F);  CHECK(last_has("FUNCTION_CALL_RESULT_AGENT") && last_has("rq2") && last_has("\"success\":false"), "function call refused as a call result");
+    feed(e, "{\"type\":\"input\",\"sessionId\":\"sess_1\",\"data\":\"eQ==\"}");
+    CHECK(last_has("GRANT_REQUIRED") && last_has("\"sessionId\":\"sess_1\""), "resume input refused, names its session");
+    feed(e, "{\"type\":\"preview:http_request\",\"payload\":{\"requestId\":\"prq1\",\"port\":3000,\"method\":\"GET\",\"path\":\"/\"}}");
+    CHECK(last_has("GRANT_REQUIRED") && last_has("\"requestId\":\"prq1\""), "http preview refused, names its request");
+    feed(e, "{\"type\":\"preview:tcp_open\",\"payload\":{\"streamId\":\"tcp_1\",\"port\":3000}}");
+    CHECK(last_has("preview:tcp_opened") && last_has("tcp_1") && last_has("GRANT_REQUIRED"), "tcp preview refused as tcp_opened error");
+    feed(e, "{\"type\":\"preview:ws_open\",\"payload\":{\"streamId\":\"ws_1\",\"port\":3000,\"path\":\"/\"}}");
+    CHECK(last_has("preview:ws_opened") && last_has("ws_1") && last_has("GRANT_REQUIRED"), "ws preview refused as ws_opened error");
     feed(e, "{\"type\":\"ping\",\"requestId\":\"p\"}"); CHECK(last_has("pong"), "ping still answered");
     // Replies to a local client leave by its own socket, so ask the gate itself.
     e->local_now = 7; int local_ok = grant_gate(e, "run", 3, BLOCK_F, strlen(BLOCK_F), "b1", 2); e->local_now = 0;
