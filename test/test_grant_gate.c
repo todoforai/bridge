@@ -1,0 +1,106 @@
+// The grant gate inside the daemon (grant.h): with trusted keys in enforce
+// mode a backend frame is refused in the shape its caller waits on, a grant
+// frame opens the gate, log mode only reports, and local runs never need one.
+//
+// Includes main.c (Noise send shimmed, entry renamed). Run: make test-grant-gate
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
+#define _GNU_SOURCE
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+static char g_last[2048];
+static int test_capture(const char *json, size_t len) {
+    snprintf(g_last, sizeof g_last, "%.*s", (int)len, json);
+    return 0;
+}
+#define noise_ws_send bridge_test_noise_send
+#define bridge_main bridge_main_unused
+#include "../main.c"
+#undef main
+#include "ed25519/monocypher-ed25519.h"
+
+int bridge_test_noise_send(noise_ws_t *n, ws_t *w, const uint8_t *pt, size_t pt_len) {
+    (void)n; (void)w;
+    return test_capture((const char *)pt, pt_len);
+}
+
+static int fails;
+#define CHECK(c, l) do { int ok_ = (c); printf("  %-58s %s\n", l, ok_ ? "ok" : "FAIL"); if (!ok_) { fails++; printf("    last: %s\n", g_last); } } while (0)
+
+static void b64url(const uint8_t *in, size_t n, char *out, size_t cap) {
+    size_t m = b64_encode(in, n, out, cap);
+    while (m && out[m - 1] == '=') out[--m] = '\0';
+    for (size_t i = 0; i < m; i++) out[i] = out[i] == '+' ? '-' : out[i] == '/' ? '_' : out[i];
+}
+
+static void feed(edge_t *e, const char *frame) { g_last[0] = '\0'; handle_command(e, frame, strlen(frame)); }
+static int last_has(const char *s) { return strstr(g_last, s) != NULL; }
+
+static const char *RUN_F   = "{\"type\":\"input\",\"sessionId\":\"00000000-0000-4000-8000-000000000000\",\"data\":\"\",\"requestId\":\"rq1\"}";
+static const char *CALL_F  = "{\"type\":\"FUNCTION_CALL_REQUEST_AGENT\",\"payload\":{\"requestId\":\"rq2\",\"functionName\":\"nope\",\"args\":{}}}";
+static const char *BLOCK_F = "{\"type\":\"run\",\"blockId\":\"b1\"}";   // no cmdB64: settles as MISSING_CMD once past the gate
+
+int main(void) {
+    char home[256] = "/tmp/bridge-gatetest.XXXXXX", dir[400], file[500], pub_s[64];
+    if (!mkdtemp(home)) { perror("mkdtemp"); return 1; }
+    setenv("HOME", home, 1); unsetenv("XDG_CONFIG_HOME");
+    snprintf(dir, sizeof dir, "%s/.config", home); mkdir(dir, 0700);
+    snprintf(dir, sizeof dir, "%s/.config/todoforai", home); mkdir(dir, 0700);
+    snprintf(file, sizeof file, "%s/trusted-keys.json", dir);
+
+    uint8_t seed[32], sk[64], pub[32], sig[64];
+    memset(seed, 3, 32); crypto_ed25519_key_pair(sk, pub, seed);
+    b64url(pub, 32, pub_s, sizeof pub_s);
+
+    g_max_sessions = 2;
+    edge_t *e = calloc(1, sizeof *e);
+    e->sessions = calloc((size_t)g_max_sessions, sizeof *e->sessions);
+    e->noise.handshake_done = 1;
+    e->device_id = "dev_me";
+
+    printf("off\n");
+    bridge_grant_load();
+    feed(e, BLOCK_F); CHECK(last_has("MISSING_CMD"), "no key file: frames pass as today");
+
+    printf("enforce\n");
+    { char *a[] = { "trust", "add", pub_s, "-y" }; cmd_trust(4, a); }
+    { char *a[] = { "trust", "mode", "enforce" }; cmd_trust(3, a); }
+    bridge_grant_load();
+    feed(e, BLOCK_F); CHECK(last_has("GRANT_REQUIRED") && last_has("\"blockId\":\"b1\""), "run refused, names its block");
+    feed(e, RUN_F);   CHECK(last_has("GRANT_REQUIRED") && last_has("\"requestId\":\"rq1\""), "input refused, names its request");
+    feed(e, CALL_F);  CHECK(last_has("FUNCTION_CALL_RESULT_AGENT") && last_has("rq2") && last_has("\"success\":false"), "function call refused as a call result");
+    feed(e, "{\"type\":\"ping\",\"requestId\":\"p\"}"); CHECK(last_has("pong"), "ping still answered");
+    // Replies to a local client leave by its own socket, so ask the gate itself.
+    e->local_now = 7; int local_ok = grant_gate(e, "run", 3, BLOCK_F, strlen(BLOCK_F), "b1", 2); e->local_now = 0;
+    CHECK(local_ok == 1, "local run needs no grant");
+
+    feed(e, "{\"type\":\"grant\",\"grant\":\"bogus.bogus\"}"); CHECK(last_has("GRANT_INVALID"), "bad grant answered GRANT_INVALID");
+    feed(e, BLOCK_F); CHECK(last_has("GRANT_REQUIRED"), "and opens nothing");
+
+    uint8_t h[64]; crypto_sha512(h, pub, 32);
+    char payload[400], a[600], b[128], frame[1000];
+    long long now = (long long)time(NULL);
+    int n = snprintf(payload, sizeof payload,
+        "{\"v\":1,\"jti\":\"grt_t\",\"kid\":\"key_%02x%02x%02x%02x%02x%02x\",\"devices\":[\"dev_me\"],\"iat\":%lld,\"exp\":%lld}",
+        h[0], h[1], h[2], h[3], h[4], h[5], now, now + 2);
+    crypto_ed25519_sign(sig, sk, (const uint8_t *)payload, (size_t)n);
+    b64url((const uint8_t *)payload, (size_t)n, a, sizeof a); b64url(sig, 64, b, sizeof b);
+    snprintf(frame, sizeof frame, "{\"type\":\"grant\",\"grant\":\"%s.%s\"}", a, b);
+    feed(e, frame);   CHECK(g_last[0] == '\0', "valid grant accepted silently");
+    feed(e, BLOCK_F); CHECK(last_has("MISSING_CMD"), "run passes the gate");
+    feed(e, CALL_F);  CHECK(!last_has("trusted devices"), "function call passes the gate");
+    sleep(3);
+    feed(e, BLOCK_F); CHECK(last_has("GRANT_REQUIRED"), "refused again once the grant expired");
+
+    printf("log\n");
+    { char *a2[] = { "trust", "mode", "log" }; cmd_trust(3, a2); }
+    sleep(1);
+    feed(e, BLOCK_F); CHECK(last_has("MISSING_CMD"), "log mode lets it through (picked up without restart)");
+
+    printf("%s\n", fails ? "FAILED" : "all ok");
+    return fails ? 1 : 0;
+}

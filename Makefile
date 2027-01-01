@@ -34,11 +34,11 @@ ifeq ($(UNAME_S),Darwin)
 endif
 
 WEBFETCH_SRCS = webfetch.c html2md/md.c html2md/fe_tok.c html2md/charset.c
-COMMON_SRCS = entry_main.c main.c pty_pool.c noise_ws.c identity.c identity_server.c cdp_local.c adb_relay.c shell_relay.c shell_cli.c $(WEBFETCH_SRCS) file_server.c subcmd.c tools.c json.c ws.c env_path.c preview.c preview_ws.c preview_tcp.c jobs.c update.c policy.c cloud_ssh.c keep_awake.c bg_task.c \
+COMMON_SRCS = entry_main.c main.c pty_pool.c noise_ws.c identity.c identity_server.c cdp_local.c adb_relay.c shell_relay.c shell_cli.c $(WEBFETCH_SRCS) file_server.c subcmd.c tools.c json.c ws.c env_path.c preview.c preview_ws.c preview_tcp.c jobs.c update.c policy.c grant.c ed25519/monocypher-ed25519.c cloud_ssh.c keep_awake.c bg_task.c \
        $(CORE)/noise/noise.c $(CORE)/noise/vendor/monocypher.c
 SRCS = $(COMMON_SRCS) pty_posix.c
 WIN_SRCS = $(COMMON_SRCS) pty_win.c
-HDRS = webfetch.h $(wildcard html2md/*.h) bg_task.h agent_browser_guard.h noise_ws.h pty.h pty_win.c identity.h identity_server.h cdp_local.h adb_relay.h shell_relay.h file_server.h subcmd.h tools.h json.h ws.h preview.h preview_ws.h preview_tcp.h jobs.h update.h policy.h cloud_ssh.h keep_awake.h \
+HDRS = webfetch.h $(wildcard html2md/*.h) bg_task.h agent_browser_guard.h noise_ws.h pty.h pty_win.c identity.h identity_server.h cdp_local.h adb_relay.h shell_relay.h file_server.h subcmd.h tools.h json.h ws.h preview.h preview_ws.h preview_tcp.h jobs.h update.h policy.h grant.h ed25519/monocypher-ed25519.h cloud_ssh.h keep_awake.h \
        $(CORE)/noise/noise.h $(CORE)/noise/vendor/monocypher.h \
        $(CORE)/cli/args.h $(CORE)/cli/vendor/ketopt.h $(CORE)/login/login.h
 
@@ -135,7 +135,7 @@ release-windows-x64: agent_browser_guard.h | build
 # PTY helpers used by the test harnesses (pty_posix.c calls into env_path.c).
 TEST_DEPS = pty_posix.c env_path.c policy.c json.c
 # Full-daemon tests list json.c themselves; policy.c needs it too.
-DAEMON_TEST_DEPS = pty_posix.c pty_pool.c env_path.c policy.c bg_task.c
+DAEMON_TEST_DEPS = pty_posix.c pty_pool.c env_path.c policy.c grant.c ed25519/monocypher-ed25519.c bg_task.c
 
 # Windows ConPTY smoke test. Cross-compiles from Linux/macOS with `zig`, but
 # the produced .exe must be RUN on a real Windows host (windows-latest in CI)
@@ -211,6 +211,23 @@ test-json: | build
 	ulimit -s 512; ./build/test-json
 
 # Device policy: prefix/symlink checks + Landlock jail on a real PTY child.
+# Signed grants: key file, token checks, modes (grant.h).
+.PHONY: test-grant
+test-grant: | build
+	$(CC) -O0 -g -Wall -Wextra -iquote . -I$(CORE)/noise -o build/test-grant test/test_grant.c grant.c \
+	    ed25519/monocypher-ed25519.c $(CORE)/noise/vendor/monocypher.c policy.c json.c
+	./build/test-grant
+
+# The gate in the daemon: refused frames answer in their caller's shape, a
+# grant frame opens it. Includes main.c with the Noise send shimmed.
+.PHONY: test-grant-gate
+test-grant-gate: | build
+	$(CC) -O0 -g -Wall -Wextra -iquote . -I$(CORE)/noise -I$(CORE)/cli -I$(CORE)/login \
+	    -DBRIDGE_VERSION='"test"' -o build/test-grant-gate \
+	    test/test_grant_gate.c noise_ws.c identity.c identity_server.c cdp_local.c adb_relay.c shell_relay.c shell_cli.c $(WEBFETCH_SRCS) file_server.c subcmd.c tools.c json.c ws.c preview.c preview_ws.c preview_tcp.c jobs.c update.c cloud_ssh.c keep_awake.c \
+	    $(DAEMON_TEST_DEPS) $(CORE)/noise/noise.c $(CORE)/noise/vendor/monocypher.c -lutil -lpthread
+	./build/test-grant-gate
+
 .PHONY: test-policy
 test-policy: | build
 	$(CC) -O0 -g -Wall -Wextra -iquote . -o build/test-policy test/test_policy.c $(TEST_DEPS) -lutil
@@ -426,7 +443,7 @@ test-local-run: | build
 
 # Static analysis: GCC analyzer + cppcheck + clang static analyzer (if present).
 # Only scans bridge sources, not vendored todoforai-c-core / monocypher.
-BRIDGE_SRCS := main.c pty_pool.c noise_ws.c identity.c subcmd.c shell_relay.c shell_cli.c $(WEBFETCH_SRCS) tools.c json.c ws.c env_path.c pty_posix.c jobs.c update.c policy.c cloud_ssh.c keep_awake.c bg_task.c
+BRIDGE_SRCS := main.c pty_pool.c noise_ws.c identity.c subcmd.c shell_relay.c shell_cli.c $(WEBFETCH_SRCS) tools.c json.c ws.c env_path.c pty_posix.c jobs.c update.c policy.c grant.c cloud_ssh.c keep_awake.c bg_task.c
 ANALYZE_INCLUDES := -I$(CORE)/noise -I$(CORE)/cli -I$(CORE)/login
 ANALYZE_DEFS := -DBRIDGE_VERSION='"analyze"'
 

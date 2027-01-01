@@ -1,0 +1,363 @@
+// Signed grants — see grant.h.
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
+#include "grant.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#ifdef _WIN32
+#  include <windows.h>
+#else
+#  include <fcntl.h>
+#  include <unistd.h>
+#endif
+
+#include "json.h"
+#include "policy.h"                       // bridge_config_dir
+#include "ed25519/monocypher-ed25519.h"
+
+#define FILE_MAX (64 * 1024)
+#define FILE_NAME "trusted-keys.json"
+
+typedef struct {
+    char    kid[24];      // "key_" + 12 hex, derived from pub — never taken from the wire
+    char    kind[12];     // mobile | web | desktop | cli
+    char    label[64];
+    uint8_t pub[32];
+} gkey_t;
+
+typedef struct { char jti[64]; char kid[24]; int64_t exp; } live_t;
+
+static struct {
+    grant_mode_t mode;
+    int      n;
+    gkey_t   keys[GRANT_MAX_KEYS];
+    char     path[1024];
+    char     err[160];
+    int64_t  mtime, size;             // of `path` when loaded
+    int64_t  checked_s;               // last on-disk change check
+    live_t   live[GRANT_MAX_LIVE];
+} G;
+
+grant_mode_t bridge_grant_mode(void) { return G.mode; }
+const char  *bridge_grant_err(void)  { return G.err; }
+const char  *bridge_grant_path(void) { return G.path; }
+
+// ── encoding ───────────────────────────────────────────────────────────────
+
+// base64url or standard, padded or not → bytes. 0 on bad input or overflow.
+static size_t b64any_decode(const char *in, size_t n, uint8_t *out, size_t cap) {
+    char tmp[GRANT_MAX_TOKEN];
+    if (n == 0 || n > sizeof tmp) return 0;
+    for (size_t i = 0; i < n; i++) tmp[i] = in[i] == '-' ? '+' : in[i] == '_' ? '/' : in[i];
+    return b64_decode(tmp, n, out, cap);
+}
+
+static void b64url_encode(const uint8_t *in, size_t n, char *out, size_t cap) {
+    size_t m = b64_encode(in, n, out, cap);
+    while (m && out[m - 1] == '=') out[--m] = '\0';
+    for (size_t i = 0; i < m; i++) out[i] = out[i] == '+' ? '-' : out[i] == '/' ? '_' : out[i];
+}
+
+// kid and the 6-digit comparison code both come from SHA-512(pub), so two
+// screens showing the same code are looking at the same key.
+static void key_ident(const uint8_t pub[32], char kid[24], char code[8]) {
+    uint8_t h[64];
+    crypto_sha512(h, pub, 32);
+    snprintf(kid, 24, "key_%02x%02x%02x%02x%02x%02x", h[0], h[1], h[2], h[3], h[4], h[5]);
+    uint32_t v = (uint32_t)h[8] << 24 | (uint32_t)h[9] << 16 | (uint32_t)h[10] << 8 | h[11];
+    if (code) snprintf(code, 8, "%06u", (unsigned)(v % 1000000u));
+}
+
+static const gkey_t *find_key(const char *kid) {
+    for (int i = 0; i < G.n; i++) if (strcmp(G.keys[i].kid, kid) == 0) return &G.keys[i];
+    return NULL;
+}
+
+// ── trusted-keys.json ──────────────────────────────────────────────────────
+
+static void set_broken(const char *why) {
+    G.mode = GRANT_ENFORCE; G.n = 0;
+    snprintf(G.err, sizeof G.err, "%s", why);
+}
+
+static int valid_kind(const char *k) {
+    return !strcmp(k, "mobile") || !strcmp(k, "web") || !strcmp(k, "desktop") || !strcmp(k, "cli");
+}
+
+static void parse(const char *buf, size_t len) {
+    char mode[16]; size_t ml = 0;
+    if (!json_validate_doc(buf, len)) { set_broken("not valid JSON"); return; }
+    if (!json_get_str_decoded(buf, len, "mode", mode, sizeof mode, &ml)) { set_broken("missing \"mode\""); return; }
+    if      (!strcmp(mode, "log"))     G.mode = GRANT_LOG;
+    else if (!strcmp(mode, "enforce")) G.mode = GRANT_ENFORCE;
+    else { set_broken("\"mode\" must be \"log\" or \"enforce\""); return; }
+
+    const char *arr; size_t al;
+    if (!json_get_arr(buf, len, "keys", &arr, &al)) { set_broken("missing \"keys\" array"); return; }
+    size_t pos = 0; const char *v; size_t vl; json_type_t t; int r;
+    while ((r = json_arr_iter(arr, al, &pos, &v, &vl, &t)) == 1) {
+        if (t != JT_OBJ || G.n >= GRANT_MAX_KEYS) { set_broken("bad or too many key entries"); return; }
+        gkey_t *k = &G.keys[G.n];
+        char pub[64]; size_t pl = 0, x = 0;
+        memset(k, 0, sizeof *k);
+        if (!json_get_str_decoded(v, vl, "pub", pub, sizeof pub, &pl) ||
+            b64any_decode(pub, pl, k->pub, 32) != 32) { set_broken("key entry without a 32-byte \"pub\""); return; }
+        if (!json_get_str_decoded(v, vl, "kind", k->kind, sizeof k->kind, &x) || !valid_kind(k->kind)) {
+            set_broken("key entry with a bad \"kind\""); return;
+        }
+        (void)json_get_str_decoded(v, vl, "label", k->label, sizeof k->label, &x);
+        key_ident(k->pub, k->kid, NULL);
+        G.n++;
+    }
+    if (r < 0) set_broken("malformed \"keys\" array");
+}
+
+// bytes read, -2 if absent, -1 on any other failure.
+static int read_file(const char *path, char *buf, size_t cap, int64_t *mtime, int64_t *size) {
+    struct stat st;
+    if (stat(path, &st) != 0) return errno == ENOENT || errno == ENOTDIR ? -2 : -1;
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    size_t n = fread(buf, 1, cap, f);
+    int bad = ferror(f) || n >= cap;
+    fclose(f);
+    if (bad) return -1;
+    *mtime = (int64_t)st.st_mtime; *size = (int64_t)st.st_size;
+    return (int)n;
+}
+
+static int user_path(char *out, size_t cap) {
+    char dir[1000];
+    if (bridge_config_dir(dir, sizeof dir) != 0) return -1;
+    return snprintf(out, cap, "%s/" FILE_NAME, dir) < (int)cap ? 0 : -1;
+}
+
+void bridge_grant_load(void) {
+    static char buf[FILE_MAX + 1];
+    char user[1024];
+    const char *cand[2] = { NULL, NULL };
+#ifndef _WIN32
+    cand[0] = "/etc/todoforai/" FILE_NAME;
+#endif
+    if (user_path(user, sizeof user) == 0) cand[1] = user;
+    G.mode = GRANT_OFF; G.n = 0; G.path[0] = '\0'; G.err[0] = '\0'; G.mtime = G.size = 0;
+    for (int i = 0; i < 2; i++) {
+        if (!cand[i]) continue;
+        int n = read_file(cand[i], buf, sizeof buf, &G.mtime, &G.size);
+        if (n == -2) continue;
+        snprintf(G.path, sizeof G.path, "%s", cand[i]);
+        if (n < 0) set_broken("cannot read (or > 64 KiB)");
+        else       parse(buf, (size_t)n);
+        break;
+    }
+    // A grant outlives neither its key nor the gate being switched off.
+    for (int i = 0; i < GRANT_MAX_LIVE; i++)
+        if (G.live[i].exp && !find_key(G.live[i].kid)) G.live[i].exp = 0;
+}
+
+// Pick up `trust add|remove|mode` (or a deleted file) without a restart.
+static void reload_if_changed(int64_t now_s) {
+    if (now_s == G.checked_s) return;
+    G.checked_s = now_s;
+    struct stat st;
+    char user[1024];
+    int changed;
+    if (G.path[0]) changed = stat(G.path, &st) != 0 || (int64_t)st.st_mtime != G.mtime || (int64_t)st.st_size != G.size;
+    else           changed = stat("/etc/todoforai/" FILE_NAME, &st) == 0 ||
+                             (user_path(user, sizeof user) == 0 && stat(user, &st) == 0);
+    if (changed) bridge_grant_load();
+}
+
+// ── grants ─────────────────────────────────────────────────────────────────
+
+int bridge_grant_gated(const char *t, size_t n) {
+    #define T(s)  (n == sizeof(s) - 1 && memcmp(t, s, n) == 0)
+    #define P(s)  (n >= sizeof(s) - 1 && memcmp(t, s, sizeof(s) - 1) == 0)
+    return T("run") || T("input") || T("FUNCTION_CALL_REQUEST_AGENT") ||
+           P("cloud_ssh_") || P("adb:") || P("preview:");
+    #undef T
+    #undef P
+}
+
+static int devices_include(const char *payload, size_t len, const char *device_id) {
+    const char *arr; size_t al, pos = 0; const char *v; size_t vl; json_type_t t;
+    size_t dl = strlen(device_id);
+    if (!json_get_arr(payload, len, "devices", &arr, &al)) return 0;
+    while (json_arr_iter(arr, al, &pos, &v, &vl, &t) == 1)
+        if (t == JT_STR && vl == dl && memcmp(v, device_id, dl) == 0) return 1;
+    return 0;
+}
+
+const char *bridge_grant_accept(const char *tok, size_t tok_len, const char *device_id, int64_t now_s) {
+    reload_if_changed(now_s);
+    if (tok_len == 0 || tok_len > GRANT_MAX_TOKEN) return "grant missing or too long";
+    const char *dot = memchr(tok, '.', tok_len);
+    if (!dot) return "grant is not payload.signature";
+
+    static uint8_t payload[GRANT_MAX_TOKEN];
+    uint8_t sig[65];
+    size_t pl = b64any_decode(tok, (size_t)(dot - tok), payload, sizeof payload);
+    if (pl == 0 || !json_validate_doc((const char *)payload, pl)) return "grant payload is not base64url JSON";
+    if (b64any_decode(dot + 1, tok_len - (size_t)(dot + 1 - tok), sig, sizeof sig) != 64) return "grant signature is not 64 bytes";
+
+    const char *p = (const char *)payload;
+    char kid[24], jti[64]; size_t x = 0;
+    long long v = 0, iat = 0, exp = 0;
+    if (json_get_i64(p, pl, "v", &v) != 1 || v != 1) return "unsupported grant version";
+    if (!json_get_str_decoded(p, pl, "kid", kid, sizeof kid, &x)) return "grant without kid";
+    if (!json_get_str_decoded(p, pl, "jti", jti, sizeof jti, &x) || x == 0) return "grant without jti";
+    if (json_get_i64(p, pl, "iat", &iat) != 1 || json_get_i64(p, pl, "exp", &exp) != 1) return "grant without iat/exp";
+
+    // Signature first: nothing below is believed until the key vouches for it.
+    const gkey_t *k = find_key(kid);
+    if (!k) return "grant signed by a key this machine does not trust";
+    if (crypto_ed25519_check(sig, k->pub, payload, pl) != 0) return "grant signature does not verify";
+
+    if (exp <= iat || exp - iat > GRANT_MAX_TTL_S) return "grant lifetime must be 1 s to 24 h";
+    if (iat > now_s + GRANT_SKEW_S) return "grant is dated in the future";
+    if (exp <= now_s) return "grant has expired";
+    if (!device_id || !devices_include(p, pl, device_id)) return "grant is for other machines";
+
+    live_t *slot = &G.live[0];
+    for (int i = 0; i < GRANT_MAX_LIVE; i++) {
+        live_t *l = &G.live[i];
+        if (l->exp && strcmp(l->jti, jti) == 0) { slot = l; break; }     // resent: same slot
+        if (l->exp <= now_s) l->exp = 0;
+        if (l->exp < slot->exp) slot = l;                                // free, else soonest to expire
+    }
+    snprintf(slot->jti, sizeof slot->jti, "%s", jti);
+    snprintf(slot->kid, sizeof slot->kid, "%s", kid);
+    slot->exp = (int64_t)exp;
+    return NULL;
+}
+
+int bridge_grant_live(int64_t now_s) {
+    reload_if_changed(now_s);
+    for (int i = 0; i < GRANT_MAX_LIVE; i++) if (G.live[i].exp > now_s) return 1;
+    return 0;
+}
+
+// ── CLI ────────────────────────────────────────────────────────────────────
+
+static int save(void) {
+    char path[1024], tmp[1040], dir[1000];
+    if (bridge_config_dir(dir, sizeof dir) != 0 || user_path(path, sizeof path) != 0) return -1;
+#ifdef _WIN32
+    CreateDirectoryA(dir, NULL);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+#else
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST) return -1;
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    FILE *f = fd >= 0 ? fdopen(fd, "w") : NULL;
+#endif
+    if (!f) return -1;
+    fprintf(f, "{\n  \"mode\": \"%s\",\n  \"keys\": [", G.mode == GRANT_ENFORCE ? "enforce" : "log");
+    for (int i = 0; i < G.n; i++) {
+        char pub[48], lab[400]; size_t u = 0;
+        b64url_encode(G.keys[i].pub, 32, pub, sizeof pub);
+        if (json_emit_str(lab, sizeof lab, &u, G.keys[i].label, -1) < 0) { fclose(f); return -1; }
+        fprintf(f, "%s\n    {\"kind\": \"%s\", \"label\": %.*s, \"pub\": \"%s\"}",
+                i ? "," : "", G.keys[i].kind, (int)u, lab, pub);
+    }
+    fputs(G.n ? "\n  ]\n}\n" : "]\n}\n", f);
+    if (fclose(f) != 0) return -1;
+#ifdef _WIN32
+    if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) return -1;
+#else
+    if (rename(tmp, path) != 0) return -1;
+#endif
+    snprintf(G.path, sizeof G.path, "%s", path);
+    return 0;
+}
+
+static void list(void) {
+    if (G.mode == GRANT_OFF) { printf("no trusted keys: the backend needs no grant on this machine\n"); return; }
+    printf("%s (mode: %s)\n", G.path, G.mode == GRANT_ENFORCE ? "enforce" : "log");
+    for (int i = 0; i < G.n; i++) {
+        char kid[24], code[8];
+        key_ident(G.keys[i].pub, kid, code);
+        printf("  %s  %-7s  code %s  %s\n", kid, G.keys[i].kind, code, G.keys[i].label);
+    }
+}
+
+int cmd_trust(int argc, char **argv) {
+    static const char *USAGE =
+        "Usage: todoforai-bridge trust add PUBKEY [--kind mobile|web|desktop|cli] [--label TEXT] [-y]\n"
+        "                              remove KID | list | mode log|enforce\n";
+    if (argc < 2 || !strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) {
+        fputs(USAGE, stdout);
+        printf("\nWith trusted keys the backend may act on this machine only while a grant\n"
+               "signed by one of them is live, so a breached backend alone cannot run\n"
+               "anything here. Keys belong to your own devices; compare the 6-digit code\n"
+               "shown here with the one on that device before adding.\n\n"
+               "  mode log       allow everything, report what enforce would refuse\n"
+               "  mode enforce   refuse without a live grant\n"
+               "Delete the file to switch grants off.\n");
+        return 0;
+    }
+    bridge_grant_load();
+    const char *sub = argv[1];
+    if (!strcmp(sub, "list")) {
+        if (G.err[0]) { fprintf(stderr, "error: %s is unusable: %s\n", G.path, G.err); return 1; }
+        list(); return 0;
+    }
+    if (G.err[0]) { fprintf(stderr, "error: %s is unusable: %s\n", G.path, G.err); return 1; }
+    if (G.path[0] && !strncmp(G.path, "/etc/", 5)) {
+        fprintf(stderr, "error: keys are managed in %s; edit that file\n", G.path); return 1;
+    }
+
+    if (!strcmp(sub, "add")) {
+        const char *pub_s = NULL, *kind = "mobile", *label = ""; int yes = 0;
+        for (int i = 2; i < argc; i++) {
+            if      (!strcmp(argv[i], "-y")) yes = 1;
+            else if (!strcmp(argv[i], "--kind")  && i + 1 < argc) kind  = argv[++i];
+            else if (!strcmp(argv[i], "--label") && i + 1 < argc) label = argv[++i];
+            else if (!pub_s && argv[i][0] != '-') pub_s = argv[i];
+            else { fputs(USAGE, stderr); return 2; }
+        }
+        gkey_t k; memset(&k, 0, sizeof k);
+        if (!pub_s || b64any_decode(pub_s, strlen(pub_s), k.pub, 32) != 32 || strlen(pub_s) > 44) {
+            fprintf(stderr, "error: PUBKEY must be a base64url Ed25519 public key (32 bytes)\n"); return 2;
+        }
+        if (!valid_kind(kind) || strlen(label) >= sizeof k.label) { fputs(USAGE, stderr); return 2; }
+        char code[8];
+        key_ident(k.pub, k.kid, code);
+        snprintf(k.kind, sizeof k.kind, "%s", kind);
+        snprintf(k.label, sizeof k.label, "%s", label);
+        if (find_key(k.kid)) { printf("%s is already trusted\n", k.kid); return 0; }
+        if (G.n >= GRANT_MAX_KEYS) { fprintf(stderr, "error: at most %d keys\n", GRANT_MAX_KEYS); return 1; }
+        printf("key %s (%s)  code %s\n", k.kid, kind, code);
+        if (!yes) {
+            char ans[8];
+            printf("Same code on your device? Trust this key [y/N]: "); fflush(stdout);
+            if (!fgets(ans, sizeof ans, stdin) || (ans[0] != 'y' && ans[0] != 'Y')) { printf("not added\n"); return 1; }
+        }
+        if (G.mode == GRANT_OFF) G.mode = GRANT_LOG;      // first key: observe before refusing
+        G.keys[G.n++] = k;
+    } else if (!strcmp(sub, "remove") && argc == 3) {
+        int at = -1;
+        for (int i = 0; i < G.n; i++) if (!strcmp(G.keys[i].kid, argv[2])) at = i;
+        if (at < 0) { fprintf(stderr, "error: no trusted key %s\n", argv[2]); return 1; }
+        if (G.n == 1 && G.mode == GRANT_ENFORCE)
+            printf("warning: last key removed in enforce mode: the backend can no longer act here\n");
+        memmove(&G.keys[at], &G.keys[at + 1], (size_t)(G.n - at - 1) * sizeof G.keys[0]);
+        G.n--;
+    } else if (!strcmp(sub, "mode") && argc == 3 && (!strcmp(argv[2], "log") || !strcmp(argv[2], "enforce"))) {
+        grant_mode_t m = !strcmp(argv[2], "log") ? GRANT_LOG : GRANT_ENFORCE;
+        if (m == GRANT_ENFORCE && G.n == 0) { fprintf(stderr, "error: add a key before enforcing\n"); return 1; }
+        G.mode = m;
+    } else {
+        fputs(USAGE, stderr); return 2;
+    }
+    if (save() != 0) { fprintf(stderr, "error: cannot write %s: %s\n", FILE_NAME, strerror(errno)); return 1; }
+    list();
+    printf("a running bridge picks this up within a second\n");
+    return 0;
+}

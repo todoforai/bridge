@@ -69,6 +69,7 @@ need proof that survives that.
 | `identity.c` / `.h`   | Host identity gathering (`uname`, `pwd`, cwd)       |
 | `tools.c` / `.h`      | Probe installed CLI tools via `scan_tools` function-call |
 | `policy.c` / `.h`     | Device policy: workspace confinement + Landlock jail |
+| `grant.c` / `.h`      | Signed grants: backend acts only while a trusted device key says so |
 
 | `ws.c` / `ws.h`       | RFC 6455 WebSocket client (sync connect, poll loop) |
 | `json.c` / `json.h`   | Minimal JSON parser/writer + base64                 |
@@ -330,6 +331,34 @@ todoforai-bridge policy list            # restart bridge to apply
 - macOS / Windows: path checks only; the shell is not confined.
 - Fail closed: bad policy file ⇒ all paths denied, no shells, reason on
   stderr.
+
+## Signed grants (optional)
+
+Protects against a breached backend: with trusted keys on this machine the
+backend may act here only while a grant signed by one of your own devices is
+live. Local-only file, never written by the wire. No file ⇒ today's behaviour.
+
+```sh
+todoforai-bridge trust add <PUBKEY> --kind mobile --label "My phone"
+todoforai-bridge trust list
+todoforai-bridge trust mode enforce     # first key starts in "log"
+todoforai-bridge trust remove key_…     # running bridge follows within 1 s
+```
+
+`~/.config/todoforai/trusted-keys.json` (or `/etc/todoforai/…`, wins):
+
+```json
+{ "mode": "log", "keys": [{ "kind": "mobile", "label": "My phone", "pub": "<base64url Ed25519>" }] }
+```
+
+- Grant: `b64url(payload).b64url(sig)`, Ed25519 (RFC 8032) over the payload
+  `{"v":1,"jti","kid","devices":["dev_…"],"iat","exp"}`; at most 24 h.
+  Arrives as `{"type":"grant","grant":"…"}`; bad ones answer `GRANT_INVALID`.
+- Gated: `run`, `input`, function calls, cloud-ssh, adb, preview. Refused
+  with `GRANT_REQUIRED` in enforce mode; reported on stderr in log mode.
+- While a grant is live the backend is trusted as before: keep grants short
+  and pair with a device policy to confine where.
+- Fail closed: bad key file ⇒ enforce with no keys.
 
 ## Keep awake while agents work (automatic)
 

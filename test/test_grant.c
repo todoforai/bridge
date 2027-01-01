@@ -1,0 +1,156 @@
+// Signed grants: key file modes, token verification, the live-grant window,
+// and the `trust` CLI. Runs under a scratch $HOME so real keys are untouched.
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/stat.h>
+
+#include "grant.h"
+#include "json.h"
+#include "ed25519/monocypher-ed25519.h"
+
+static int fails = 0;
+#define CHECK(c, l) do { int ok_ = (c); printf("  %-58s %s\n", l, ok_ ? "ok" : "FAIL"); if (!ok_) fails++; } while (0)
+
+static char cfg[700], keyfile[800];
+
+static void b64url(const uint8_t *in, size_t n, char *out, size_t cap) {
+    size_t m = b64_encode(in, n, out, cap);
+    while (m && out[m - 1] == '=') out[--m] = '\0';
+    for (size_t i = 0; i < m; i++) out[i] = out[i] == '+' ? '-' : out[i] == '/' ? '_' : out[i];
+}
+
+static void write_keys(const char *mode, const uint8_t pub[32]) {
+    char p[64]; b64url(pub, 32, p, sizeof p);
+    FILE *f = fopen(keyfile, "w");
+    fprintf(f, "{\"mode\":\"%s\",\"keys\":[{\"kind\":\"mobile\",\"label\":\"t\",\"pub\":\"%s\"}]}", mode, p);
+    fclose(f);
+}
+
+// kid as the bridge derives it, read back from `trust list`-free internals:
+// sign a probe and let accept() tell us — simpler: recompute like grant.c.
+static void kid_of(const uint8_t pub[32], char kid[24]) {
+    uint8_t h[64]; crypto_sha512(h, pub, 32);
+    snprintf(kid, 24, "key_%02x%02x%02x%02x%02x%02x", h[0], h[1], h[2], h[3], h[4], h[5]);
+}
+
+static void mint(char *tok, size_t cap, const uint8_t sk[64], const char *kid, const char *jti,
+                 const char *devices, long long iat, long long exp, int v) {
+    char payload[512], a[800], b[128]; uint8_t sig[64];
+    int n = snprintf(payload, sizeof payload, "{\"v\":%d,\"jti\":\"%s\",\"kid\":\"%s\",\"devices\":%s,\"iat\":%lld,\"exp\":%lld}",
+                     v, jti, kid, devices, iat, exp);
+    crypto_ed25519_sign(sig, sk, (const uint8_t *)payload, (size_t)n);
+    b64url((const uint8_t *)payload, (size_t)n, a, sizeof a);
+    b64url(sig, 64, b, sizeof b);
+    snprintf(tok, cap, "%s.%s", a, b);
+}
+#define ACCEPT(t, now) bridge_grant_accept((t), strlen(t), "dev_me", (now))
+
+int main(void) {
+    char t[512];
+    snprintf(t, sizeof t, "/tmp/bridge-granttest.XXXXXX");
+    if (!mkdtemp(t)) { perror("mkdtemp"); return 1; }
+    setenv("HOME", t, 1); unsetenv("XDG_CONFIG_HOME");
+    snprintf(cfg, sizeof cfg, "%s/.config", t); mkdir(cfg, 0700);
+    snprintf(cfg, sizeof cfg, "%s/.config/todoforai", t); mkdir(cfg, 0700);
+    snprintf(keyfile, sizeof keyfile, "%s/trusted-keys.json", cfg);
+
+    uint8_t seed[32], sk[64], pub[32], sk2[64], pub2[32];
+    memset(seed, 7, 32); crypto_ed25519_key_pair(sk, pub, seed);
+    memset(seed, 9, 32); crypto_ed25519_key_pair(sk2, pub2, seed);
+    char kid[24], kid2[24]; kid_of(pub, kid); kid_of(pub2, kid2);
+    char tok[2048];
+    const long long NOW = 2000000000;
+
+    printf("RFC 8032 test vector 1\n");
+    {   // empty message, from the RFC: proves this is real Ed25519 (SHA-512), not Monocypher's BLAKE2b EdDSA
+        static const uint8_t P[32] = {0xd7,0x5a,0x98,0x01,0x82,0xb1,0x0a,0xb7,0xd5,0x4b,0xfe,0xd3,0xc9,0x64,0x07,0x3a,
+                                      0x0e,0xe1,0x72,0xf3,0xda,0xa6,0x23,0x25,0xaf,0x02,0x1a,0x68,0xf7,0x07,0x51,0x1a};
+        static const uint8_t S[64] = {0xe5,0x56,0x43,0x00,0xc3,0x60,0xac,0x72,0x90,0x86,0xe2,0xcc,0x80,0x6e,0x82,0x8a,
+                                      0x84,0x87,0x7f,0x1e,0xb8,0xe5,0xd9,0x74,0xd8,0x73,0xe0,0x65,0x22,0x49,0x01,0x55,
+                                      0x5f,0xb8,0x82,0x15,0x90,0xa3,0x3b,0xac,0xc6,0x1e,0x39,0x70,0x1c,0xf9,0xb4,0x6b,
+                                      0xd2,0x5b,0xf5,0xf0,0x59,0x5b,0xbe,0x24,0x65,0x51,0x41,0x43,0x8e,0x7a,0x10,0x0b};
+        CHECK(crypto_ed25519_check(S, P, (const uint8_t *)"", 0) == 0, "RFC signature verifies");
+        CHECK(crypto_ed25519_check(S, P, (const uint8_t *)"x", 1) != 0, "other message does not");
+    }
+
+    printf("modes\n");
+    bridge_grant_load();
+    CHECK(bridge_grant_mode() == GRANT_OFF, "no file: off");
+    write_keys("log", pub); bridge_grant_load();
+    CHECK(bridge_grant_mode() == GRANT_LOG && !bridge_grant_err()[0], "log");
+    write_keys("enforce", pub); bridge_grant_load();
+    CHECK(bridge_grant_mode() == GRANT_ENFORCE, "enforce");
+    { FILE *f = fopen(keyfile, "w"); fputs("{\"mode\":\"enforce\",\"keys\":[{\"pub\":\"short\"}]}", f); fclose(f); }
+    bridge_grant_load();
+    CHECK(bridge_grant_mode() == GRANT_ENFORCE && bridge_grant_err()[0], "bad key entry: enforce, no keys, reason set");
+    { FILE *f = fopen(keyfile, "w"); fputs("{\"mode\":\"off\",\"keys\":[]}", f); fclose(f); }
+    bridge_grant_load();
+    CHECK(bridge_grant_mode() == GRANT_ENFORCE && bridge_grant_err()[0], "unknown mode fails closed");
+
+    printf("gated frame types\n");
+    #define G(s) bridge_grant_gated(s, strlen(s))
+    CHECK(G("run") && G("input") && G("FUNCTION_CALL_REQUEST_AGENT"), "run, input, function call");
+    CHECK(G("cloud_ssh_offer") && G("adb:data") && G("preview:tcp_open"), "cloud ssh, adb, preview");
+    CHECK(!G("ping") && !G("grant") && !G("detach") && !G("task_kill") && !G("shell:data"), "ping, grant, detach, task_kill, shell replies");
+
+    printf("tokens\n");
+    write_keys("enforce", pub); bridge_grant_load();
+    CHECK(!bridge_grant_live(NOW), "nothing live at start");
+    mint(tok, sizeof tok, sk, kid, "grt_1", "[\"dev_other\",\"dev_me\"]", NOW, NOW + 600, 1);
+    { char bad[2048]; snprintf(bad, sizeof bad, "%s", tok); bad[5] = bad[5] == 'A' ? 'B' : 'A';
+      CHECK(ACCEPT(bad, NOW) != NULL, "tampered payload refused"); }
+    { char bad[2048]; snprintf(bad, sizeof bad, "%s", tok); size_t l = strlen(bad); bad[l - 2] = bad[l - 2] == 'A' ? 'B' : 'A';
+      CHECK(ACCEPT(bad, NOW) != NULL, "tampered signature refused"); }
+    CHECK(ACCEPT("nodot", NOW) != NULL && ACCEPT("", NOW) != NULL, "malformed refused");
+    CHECK(!bridge_grant_live(NOW), "refusals leave nothing live");
+    CHECK(ACCEPT(tok, NOW) == NULL, "valid grant accepted");
+    CHECK(bridge_grant_live(NOW + 599) && !bridge_grant_live(NOW + 600), "live until exp, not after");
+    CHECK(ACCEPT(tok, NOW + 600) != NULL, "expired refused");
+
+    mint(tok, sizeof tok, sk2, kid2, "grt_2", "[\"dev_me\"]", NOW, NOW + 600, 1);
+    CHECK(ACCEPT(tok, NOW) != NULL, "untrusted key refused");
+    mint(tok, sizeof tok, sk2, kid, "grt_3", "[\"dev_me\"]", NOW, NOW + 600, 1);
+    CHECK(ACCEPT(tok, NOW) != NULL, "other key claiming a trusted kid refused");
+    mint(tok, sizeof tok, sk, kid, "grt_4", "[\"dev_other\"]", NOW, NOW + 600, 1);
+    CHECK(ACCEPT(tok, NOW) != NULL, "other machines' grant refused");
+    mint(tok, sizeof tok, sk, kid, "grt_5", "[\"dev_me\"]", NOW, NOW + GRANT_MAX_TTL_S + 1, 1);
+    CHECK(ACCEPT(tok, NOW) != NULL, "longer than 24 h refused");
+    mint(tok, sizeof tok, sk, kid, "grt_6", "[\"dev_me\"]", NOW + 3600, NOW + 7200, 1);
+    CHECK(ACCEPT(tok, NOW) != NULL, "future-dated refused");
+    mint(tok, sizeof tok, sk, kid, "grt_7", "[\"dev_me\"]", NOW, NOW + 600, 2);
+    CHECK(ACCEPT(tok, NOW) != NULL, "unknown version refused");
+
+    printf("many grants\n");
+    for (int i = 0; i < GRANT_MAX_LIVE + 4; i++) {
+        char jti[32]; snprintf(jti, sizeof jti, "grt_m%d", i);
+        mint(tok, sizeof tok, sk, kid, jti, "[\"dev_me\"]", NOW, NOW + 1000 + i, 1);
+        if (ACCEPT(tok, NOW) != NULL) fails++;
+    }
+    CHECK(bridge_grant_live(NOW + 1000 + GRANT_MAX_LIVE + 2), "full table keeps the longest-lived");
+
+    printf("key removed while a grant is live\n");
+    sleep(1);                                            // mtime granularity
+    write_keys("enforce", pub2);
+    CHECK(!bridge_grant_live(NOW + 2), "grant dies with its key, no restart");
+
+    printf("trust CLI\n");
+    remove(keyfile);
+    char p[64]; b64url(pub, 32, p, sizeof p);
+    { char *a[] = { "trust", "add", p, "--kind", "web", "--label", "Chrome \"x\"", "-y" }; CHECK(cmd_trust(8, a) == 0, "add"); }
+    bridge_grant_load();
+    CHECK(bridge_grant_mode() == GRANT_LOG && !bridge_grant_err()[0], "first key starts in log mode");
+    { char *a[] = { "trust", "mode", "enforce" }; CHECK(cmd_trust(3, a) == 0, "mode enforce"); }
+    mint(tok, sizeof tok, sk, kid, "grt_c", "[\"dev_me\"]", NOW, NOW + 600, 1);
+    bridge_grant_load();
+    CHECK(bridge_grant_mode() == GRANT_ENFORCE && ACCEPT(tok, NOW) == NULL, "CLI-added key verifies a grant");
+    { char *a[] = { "trust", "add", "not-a-key", "-y" }; CHECK(cmd_trust(4, a) == 2, "bad pubkey refused"); }
+    { char *a[] = { "trust", "remove", kid }; CHECK(cmd_trust(3, a) == 0, "remove"); }
+    { char *a[] = { "trust", "mode", "log" }; cmd_trust(3, a); }
+    { char *a[] = { "trust", "mode", "enforce" }; CHECK(cmd_trust(3, a) == 1, "enforce without keys refused"); }
+
+    printf("%s\n", fails ? "FAILED" : "all ok");
+    return fails ? 1 : 0;
+}

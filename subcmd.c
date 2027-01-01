@@ -365,6 +365,7 @@ void print_help(void) {
            "  enroll               print a token to provision another device\n"
            "  update               install the latest release\n"
            "  policy               confine the backend to listed workspaces on this device\n"
+           "  trust                require grants signed by your own devices for backend requests\n"
            "  config               keep-awake on|off: no system sleep while agents work\n\n"
            "      --kill           replace a bridge already running for this device\n"
            "      --mayfly TODO    ephemeral session scoped to that todo (used by tfa-cli --isolated)\n"

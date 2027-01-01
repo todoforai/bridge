@@ -22,6 +22,7 @@
 //     → {"type":"ack","requestId":"..."}                            // success reply for input
 //     → {"type":"exit","sessionId":"uuid","blockId":"...","code":N}
 //     ↔ {"type":"error","sessionId":"uuid","blockId":"...","code":"ERR","message":"..."}
+//     ← {"type":"grant","grant":"<token>"}                          // user-signed leave to act here (grant.h)
 //   Payload-wrapped (generic function dispatch, shared with agent↔edge):
 //     ← {"type":"FUNCTION_CALL_REQUEST_AGENT","payload":{"requestId","functionName","args",...}}
 //     → {"type":"FUNCTION_CALL_RESULT_AGENT","payload":{"requestId","success","result"|"error",...}}
@@ -102,6 +103,7 @@ static void *memmem_compat(const void *h, size_t hl, const void *n, size_t nl) {
 #include "tools.h"
 #include "update.h"
 #include "policy.h"
+#include "grant.h"
 #include "cloud_ssh.h"
 #include "login.h"
 #include "adb_relay.h"
@@ -2923,6 +2925,42 @@ static void send_keep_awake_state(edge_t *e) {
     if (n > 0 && e->identity_sent) (void)send_json(e, buf, (size_t)n);
 }
 
+// Signed grants (grant.h): 1 = the frame may proceed. In enforce mode a
+// refused frame is answered in the shape its caller is waiting on, so
+// nothing hangs until a timeout. Local runs come from this machine's own
+// user, not the backend, and need no grant.
+static int grant_gate(edge_t *e, const char *type, size_t type_len, const char *msg, size_t msg_len,
+                      const char *bid, size_t bid_len) {
+    static const char WHY[] = "this machine runs backend requests only with a grant signed by one of its owner's trusted devices";
+    if (e->local_now || !bridge_grant_gated(type, type_len)) return 1;
+    int64_t now = (int64_t)time(NULL);
+    int live = bridge_grant_live(now);               // also picks up a changed key file
+    grant_mode_t mode = bridge_grant_mode();
+    if (mode == GRANT_OFF || live) return 1;
+    if (mode == GRANT_LOG) {
+        static int64_t last; static unsigned held;
+        if (now - last >= 10) {                       // data frames would flood the log
+            fprintf(stderr, "grant: would refuse %.*s (no live grant; %u more since last report)\n", (int)type_len, type, held);
+            last = now; held = 0;
+        } else held++;
+        return 1;
+    }
+    const char *payload = NULL, *rid = NULL, *aid = NULL, *eid = NULL;
+    size_t payload_len = 0, rid_len = 0, aid_len = 0, eid_len = 0;
+    if (json_get_obj(msg, msg_len, "payload", &payload, &payload_len) &&
+        json_get_str(payload, payload_len, "requestId", &rid, &rid_len) && rid_len > 0 &&
+        type_len > 14 && memcmp(type, "FUNCTION_CALL_", 14) == 0) {
+        json_get_str(payload, payload_len, "agentId", &aid, &aid_len);
+        json_get_str(payload, payload_len, "edgeId", &eid, &eid_len);
+        send_function_call_error(e, rid, rid_len, aid, aid_len, eid, eid_len, WHY);
+    } else if (!bid && json_get_str(msg, msg_len, "requestId", &rid, &rid_len) && is_valid_id(rid, rid_len)) {
+        send_req_error(e, NULL, 0, rid, rid_len, "GRANT_REQUIRED", WHY);
+    } else {
+        send_error(e, NULL, 0, bid, bid_len, "GRANT_REQUIRED", WHY);
+    }
+    return 0;
+}
+
 static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
     const char *type = NULL; size_t type_len = 0;
     if (!json_get_str(msg, msg_len, "type", &type, &type_len)) return 0;
@@ -2934,6 +2972,15 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
                           "blockId must be 1-64 chars of [A-Za-z0-9_.-]");
 
     #define IS(s) (type_len == sizeof(s) - 1 && memcmp(type, s, sizeof(s) - 1) == 0)
+
+    if (IS("grant")) {
+        const char *g = NULL; size_t g_len = 0;
+        json_get_str(msg, msg_len, "grant", &g, &g_len);
+        const char *why = bridge_grant_accept(g, g_len, e->device_id, (int64_t)time(NULL));
+        if (why) return send_error(e, NULL, 0, NULL, 0, "GRANT_INVALID", why);
+        return 0;
+    }
+    if (!grant_gate(e, type, type_len, msg, msg_len, has_bid ? bid : NULL, bid_len)) return 0;
 
     if (IS("run")) {
         // Sentinel-bracketed exec. Backend never wraps; bridge owns the dance.
@@ -5211,6 +5258,9 @@ int bridge_main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "policy") == 0) {
         return cmd_policy(argc - 1, argv + 1);
     }
+    if (argc >= 2 && strcmp(argv[1], "trust") == 0) {
+        return cmd_trust(argc - 1, argv + 1);
+    }
     // `--update` is accepted as an alias: it's the first thing people try.
     if (argc >= 2 && (strcmp(argv[1], "update") == 0 || strcmp(argv[1], "--update") == 0)) {
         return cmd_update(argc - 1, argv + 1);
@@ -5445,6 +5495,13 @@ int bridge_main(int argc, char **argv) {
     else if (g_policy.active)
         fprintf(stderr, "policy: %d workspace(s) from %s (jail %s)\n",
                 g_policy.n, g_policy.path, g_policy.jail ? "on" : "off");
+    bridge_grant_load();
+    if (bridge_grant_err()[0])
+        fprintf(stderr, "grant: %s is UNUSABLE (%s) — refusing backend requests until fixed\n",
+                bridge_grant_path(), bridge_grant_err());
+    else if (bridge_grant_mode() != GRANT_OFF)
+        fprintf(stderr, "grant: trusted keys from %s (mode %s)\n", bridge_grant_path(),
+                bridge_grant_mode() == GRANT_ENFORCE ? "enforce" : "log");
     g_max_sessions = resolve_max_sessions();
     // Each session needs a master fd + a few transient pipes in the child
     // spawn path. Add headroom for the bridge's own fds (ws, stdio, etc.).
