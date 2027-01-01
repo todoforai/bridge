@@ -93,8 +93,10 @@ int main(void) {
     printf("gated frame types\n");
     #define G(s) bridge_grant_gated(s, strlen(s))
     CHECK(G("run") && G("input") && G("FUNCTION_CALL_REQUEST_AGENT"), "run, input, function call");
-    CHECK(G("cloud_ssh_offer") && G("adb:data") && G("preview:tcp_open"), "cloud ssh, adb, preview");
-    CHECK(!G("ping") && !G("grant") && !G("detach") && !G("task_kill") && !G("shell:data"), "ping, grant, detach, task_kill, shell replies");
+    CHECK(G("cloud_ssh_offer") && G("adb:data") && G("preview:tcp_open") && G("keep_awake"), "cloud ssh, adb, preview, keep_awake");
+    CHECK(G("something_new"), "a type nobody classified is gated");
+    CHECK(!G("ping") && !G("grant") && !G("detach") && !G("task_kill") && !G("task_list") &&
+          !G("shell:data") && !G("cdp_local_result") && !G("subagent_token"), "exempt list");
 
     printf("tokens\n");
     write_keys("enforce", pub); bridge_grant_load();
@@ -120,6 +122,8 @@ int main(void) {
     CHECK(ACCEPT(tok, NOW) != NULL, "longer than 24 h refused");
     mint(tok, sizeof tok, sk, kid, "grt_6", "[\"dev_me\"]", NOW + 3600, NOW + 7200, 1);
     CHECK(ACCEPT(tok, NOW) != NULL, "future-dated refused");
+    mint(tok, sizeof tok, sk, kid, "grt_8", "[\"dev_me\"]", -9223372036854775807LL, NOW + 600, 1);
+    CHECK(ACCEPT(tok, NOW) != NULL, "absurd iat refused without overflow");
     mint(tok, sizeof tok, sk, kid, "grt_7", "[\"dev_me\"]", NOW, NOW + 600, 2);
     CHECK(ACCEPT(tok, NOW) != NULL, "unknown version refused");
 
@@ -132,7 +136,6 @@ int main(void) {
     CHECK(bridge_grant_live(NOW + 1000 + GRANT_MAX_LIVE + 2), "full table keeps the longest-lived");
 
     printf("key removed while a grant is live\n");
-    sleep(1);                                            // mtime granularity
     write_keys("enforce", pub2);
     CHECK(!bridge_grant_live(NOW + 2), "grant dies with its key, no restart");
 

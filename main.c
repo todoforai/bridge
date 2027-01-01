@@ -2931,7 +2931,7 @@ static void send_keep_awake_state(edge_t *e) {
 // user, not the backend, and need no grant.
 static int grant_gate(edge_t *e, const char *type, size_t type_len, const char *msg, size_t msg_len,
                       const char *bid, size_t bid_len) {
-    static const char WHY[] = "this machine runs backend requests only with a grant signed by one of its owner's trusted devices";
+    static const char WHY[] = "GRANT_REQUIRED: this machine runs backend requests only with a grant signed by one of its owner's trusted devices";
     if (e->local_now || !bridge_grant_gated(type, type_len)) return 1;
     int64_t now = (int64_t)time(NULL);
     int live = bridge_grant_live(now);               // also picks up a changed key file
@@ -2954,9 +2954,9 @@ static int grant_gate(edge_t *e, const char *type, size_t type_len, const char *
         json_get_str(payload, payload_len, "edgeId", &eid, &eid_len);
         send_function_call_error(e, rid, rid_len, aid, aid_len, eid, eid_len, WHY);
     } else if (!bid && json_get_str(msg, msg_len, "requestId", &rid, &rid_len) && is_valid_id(rid, rid_len)) {
-        send_req_error(e, NULL, 0, rid, rid_len, "GRANT_REQUIRED", WHY);
+        send_req_error(e, NULL, 0, rid, rid_len, "GRANT_REQUIRED", WHY + 16);
     } else {
-        send_error(e, NULL, 0, bid, bid_len, "GRANT_REQUIRED", WHY);
+        send_error(e, NULL, 0, bid, bid_len, "GRANT_REQUIRED", WHY + 16);
     }
     return 0;
 }

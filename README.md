@@ -354,7 +354,8 @@ todoforai-bridge trust remove key_…     # running bridge follows within 1 s
 - Grant: `b64url(payload).b64url(sig)`, Ed25519 (RFC 8032) over the payload
   `{"v":1,"jti","kid","devices":["dev_…"],"iat","exp"}`; at most 24 h.
   Arrives as `{"type":"grant","grant":"…"}`; bad ones answer `GRANT_INVALID`.
-- Gated: `run`, `input`, function calls, cloud-ssh, adb, preview. Refused
+- Gated: every backend frame except the protocol itself, stop/list of
+  running work and replies to local requests (list in `grant.c`). Refused
   with `GRANT_REQUIRED` in enforce mode; reported on stderr in log mode.
 - While a grant is live the backend is trusted as before: keep grants short
   and pair with a device policy to confine where.

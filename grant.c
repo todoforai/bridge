@@ -8,7 +8,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <time.h>
 #ifdef _WIN32
 #  include <windows.h>
 #else
@@ -38,8 +37,7 @@ static struct {
     gkey_t   keys[GRANT_MAX_KEYS];
     char     path[1024];
     char     err[160];
-    int64_t  mtime, size;             // of `path` when loaded
-    int64_t  checked_s;               // last on-disk change check
+    int64_t  loaded_s;                // when the file was last read
     live_t   live[GRANT_MAX_LIVE];
 } G;
 
@@ -110,7 +108,7 @@ static void parse(const char *buf, size_t len) {
         if (!json_get_str_decoded(v, vl, "kind", k->kind, sizeof k->kind, &x) || !valid_kind(k->kind)) {
             set_broken("key entry with a bad \"kind\""); return;
         }
-        (void)json_get_str_decoded(v, vl, "label", k->label, sizeof k->label, &x);
+        if (!json_get_str_decoded(v, vl, "label", k->label, sizeof k->label, &x)) k->label[0] = '\0';
         key_ident(k->pub, k->kid, NULL);
         G.n++;
     }
@@ -118,17 +116,13 @@ static void parse(const char *buf, size_t len) {
 }
 
 // bytes read, -2 if absent, -1 on any other failure.
-static int read_file(const char *path, char *buf, size_t cap, int64_t *mtime, int64_t *size) {
-    struct stat st;
-    if (stat(path, &st) != 0) return errno == ENOENT || errno == ENOTDIR ? -2 : -1;
+static int read_file(const char *path, char *buf, size_t cap) {
     FILE *f = fopen(path, "rb");
-    if (!f) return -1;
+    if (!f) return errno == ENOENT || errno == ENOTDIR ? -2 : -1;
     size_t n = fread(buf, 1, cap, f);
     int bad = ferror(f) || n >= cap;
     fclose(f);
-    if (bad) return -1;
-    *mtime = (int64_t)st.st_mtime; *size = (int64_t)st.st_size;
-    return (int)n;
+    return bad ? -1 : (int)n;
 }
 
 static int user_path(char *out, size_t cap) {
@@ -145,10 +139,10 @@ void bridge_grant_load(void) {
     cand[0] = "/etc/todoforai/" FILE_NAME;
 #endif
     if (user_path(user, sizeof user) == 0) cand[1] = user;
-    G.mode = GRANT_OFF; G.n = 0; G.path[0] = '\0'; G.err[0] = '\0'; G.mtime = G.size = 0;
+    G.mode = GRANT_OFF; G.n = 0; G.path[0] = '\0'; G.err[0] = '\0';
     for (int i = 0; i < 2; i++) {
         if (!cand[i]) continue;
-        int n = read_file(cand[i], buf, sizeof buf, &G.mtime, &G.size);
+        int n = read_file(cand[i], buf, sizeof buf);
         if (n == -2) continue;
         snprintf(G.path, sizeof G.path, "%s", cand[i]);
         if (n < 0) set_broken("cannot read (or > 64 KiB)");
@@ -160,26 +154,31 @@ void bridge_grant_load(void) {
         if (G.live[i].exp && !find_key(G.live[i].kid)) G.live[i].exp = 0;
 }
 
-// Pick up `trust add|remove|mode` (or a deleted file) without a restart.
-static void reload_if_changed(int64_t now_s) {
-    if (now_s == G.checked_s) return;
-    G.checked_s = now_s;
-    struct stat st;
-    char user[1024];
-    int changed;
-    if (G.path[0]) changed = stat(G.path, &st) != 0 || (int64_t)st.st_mtime != G.mtime || (int64_t)st.st_size != G.size;
-    else           changed = stat("/etc/todoforai/" FILE_NAME, &st) == 0 ||
-                             (user_path(user, sizeof user) == 0 && stat(user, &st) == 0);
-    if (changed) bridge_grant_load();
+// Pick up `trust add|remove|mode`, a deleted file or a new /etc one without a
+// restart: the whole (≤ 64 KiB) file is read again, at most once a second,
+// so there is no change detection to get wrong.
+static void reload(int64_t now_s) {
+    if (now_s == G.loaded_s) return;
+    G.loaded_s = now_s;
+    bridge_grant_load();
 }
 
 // ── grants ─────────────────────────────────────────────────────────────────
 
+// Default is gated, so a frame type added later needs a grant until someone
+// decides otherwise. Exempt, and why:
+//   ping, grant            the protocol itself
+//   detach, task_kill,     only stop or list what a grant already started
+//     task_list
+//   cdp_local_result,      answers to requests this machine's own user made
+//     shell:*
+//   subagent_token         the bridge's own API token and update notice; the
+//                          update channel is trusted by decision, not by grant
 int bridge_grant_gated(const char *t, size_t n) {
     #define T(s)  (n == sizeof(s) - 1 && memcmp(t, s, n) == 0)
     #define P(s)  (n >= sizeof(s) - 1 && memcmp(t, s, sizeof(s) - 1) == 0)
-    return T("run") || T("input") || T("FUNCTION_CALL_REQUEST_AGENT") ||
-           P("cloud_ssh_") || P("adb:") || P("preview:");
+    return !(T("ping") || T("grant") || T("detach") || T("task_kill") || T("task_list") ||
+             T("cdp_local_result") || P("shell:") || T("subagent_token"));
     #undef T
     #undef P
 }
@@ -194,7 +193,7 @@ static int devices_include(const char *payload, size_t len, const char *device_i
 }
 
 const char *bridge_grant_accept(const char *tok, size_t tok_len, const char *device_id, int64_t now_s) {
-    reload_if_changed(now_s);
+    reload(now_s);
     if (tok_len == 0 || tok_len > GRANT_MAX_TOKEN) return "grant missing or too long";
     const char *dot = memchr(tok, '.', tok_len);
     if (!dot) return "grant is not payload.signature";
@@ -218,7 +217,7 @@ const char *bridge_grant_accept(const char *tok, size_t tok_len, const char *dev
     if (!k) return "grant signed by a key this machine does not trust";
     if (crypto_ed25519_check(sig, k->pub, payload, pl) != 0) return "grant signature does not verify";
 
-    if (exp <= iat || exp - iat > GRANT_MAX_TTL_S) return "grant lifetime must be 1 s to 24 h";
+    if (iat < 0 || exp <= iat || exp - iat > GRANT_MAX_TTL_S) return "grant lifetime must be 1 s to 24 h";
     if (iat > now_s + GRANT_SKEW_S) return "grant is dated in the future";
     if (exp <= now_s) return "grant has expired";
     if (!device_id || !devices_include(p, pl, device_id)) return "grant is for other machines";
@@ -237,7 +236,7 @@ const char *bridge_grant_accept(const char *tok, size_t tok_len, const char *dev
 }
 
 int bridge_grant_live(int64_t now_s) {
-    reload_if_changed(now_s);
+    reload(now_s);
     for (int i = 0; i < GRANT_MAX_LIVE; i++) if (G.live[i].exp > now_s) return 1;
     return 0;
 }
@@ -319,7 +318,7 @@ int cmd_trust(int argc, char **argv) {
             if      (!strcmp(argv[i], "-y")) yes = 1;
             else if (!strcmp(argv[i], "--kind")  && i + 1 < argc) kind  = argv[++i];
             else if (!strcmp(argv[i], "--label") && i + 1 < argc) label = argv[++i];
-            else if (!pub_s && argv[i][0] != '-') pub_s = argv[i];
+            else if (!pub_s) pub_s = argv[i];          // may start with '-': base64url
             else { fputs(USAGE, stderr); return 2; }
         }
         gkey_t k; memset(&k, 0, sizeof k);

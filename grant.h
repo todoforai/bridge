@@ -12,8 +12,9 @@
 // after a reconnect is harmless). token = b64url(payload) "." b64url(sig64),
 // sig over the payload bytes as sent. payload:
 //   {"v":1,"jti":"grt_…","kid":"key_…","devices":["dev_…"],"iat":S,"exp":S}
-// The bridge keeps verified grants in memory; a gated frame (run, input,
-// function call, cloud-ssh, adb, preview) passes while one is unexpired.
+// The bridge keeps verified grants in memory; every backend frame that acts
+// on the machine (all but the few listed at bridge_grant_gated) passes only
+// while one is unexpired. Work already started is not cut off at expiry.
 // Grants are not attached to frames: the bridge cannot tie a grant to a
 // command's content, so a per-frame copy would add bytes and no safety.
 //
@@ -51,7 +52,7 @@ grant_mode_t bridge_grant_mode(void);
 const char  *bridge_grant_err(void);      // "" when the file is fine
 const char  *bridge_grant_path(void);     // "" when off
 
-// 1 if a frame of this type acts on the machine and so needs a live grant.
+// 1 unless the type is on the short exempt list (grant.c): unknown = gated.
 int bridge_grant_gated(const char *type, size_t type_len);
 
 // Verify a token for this device and remember it until it expires.
@@ -59,7 +60,7 @@ int bridge_grant_gated(const char *type, size_t type_len);
 const char *bridge_grant_accept(const char *tok, size_t tok_len, const char *device_id, int64_t now_s);
 
 // 1 while some accepted grant is unexpired and its key still trusted.
-// Re-reads the key file when it changed on disk (checked once a second).
+// Re-reads the key file at most once a second.
 int bridge_grant_live(int64_t now_s);
 
 // `todoforai-bridge trust add PUBKEY | remove KID | list | mode log|enforce`
