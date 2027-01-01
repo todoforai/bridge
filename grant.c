@@ -217,30 +217,68 @@ static int devices_include(const char *payload, size_t len, const char *device_i
     return 0;
 }
 
+// "b64url(payload).b64url(sig)" → the payload, which must be JSON. NULL = ok.
+static const char *unpack(const char *tok, size_t tok_len, uint8_t *payload, size_t cap, size_t *pl, uint8_t sig[65]) {
+    const char *dot = memchr(tok, '.', tok_len);
+    if (!dot) return "grant is not payload.signature";
+    *pl = b64any_decode(tok, (size_t)(dot - tok), payload, cap);
+    if (*pl == 0 || !json_validate_doc((const char *)payload, *pl)) return "grant payload is not base64url JSON";
+    if (b64any_decode(dot + 1, tok_len - (size_t)(dot + 1 - tok), sig, 65) != 64) return "grant signature is not 64 bytes";
+    return NULL;
+}
+
+// The grant names a key that is not in the file, but brings a phone's word for
+// it ("cert", grant.h). Out: that key, and the phone's entry it rests on.
+static const char *vouched(const char *grant, size_t gl, const char *kid, int64_t now_s,
+                           uint8_t pub[32], const gkey_t **phone, long long *until) {
+    char cert[CERT_MAX_TOKEN], typ[8], by[24], pub_s[64], own[24];
+    uint8_t payload[CERT_MAX_TOKEN], sig[65], raw[64];
+    size_t cl = 0, pl = 0, x = 0;
+    long long v = 0, iat = 0;
+    if (!json_get_str_decoded(grant, gl, "cert", cert, sizeof cert, &cl)) return "grant signed by a key this machine does not trust";
+    if (unpack(cert, cl, payload, sizeof payload, &pl, sig)) return "grant carries a malformed cert";
+    const char *p = (const char *)payload;
+    if (!json_get_str_decoded(p, pl, "kid", by, sizeof by, &x)) return "grant carries a malformed cert";
+    *phone = find_key(by);
+    if (!*phone || strcmp((*phone)->kind, "mobile")) return "cert is not from a phone this machine trusts";
+    if (crypto_ed25519_check(sig, (*phone)->pub, payload, pl) != 0) return "cert signature does not verify";
+
+    if (json_get_i64(p, pl, "v", &v) != 1 || v != 1 ||
+        !json_get_str_decoded(p, pl, "typ", typ, sizeof typ, &x) || strcmp(typ, "key") ||
+        !json_get_str_decoded(p, pl, "pub", pub_s, sizeof pub_s, &x) || b64any_decode(pub_s, x, raw, sizeof raw) != 32 ||
+        json_get_i64(p, pl, "iat", &iat) != 1 || json_get_i64(p, pl, "exp", until) != 1) return "grant carries a malformed cert";
+    if (iat < 0 || *until <= iat || *until - iat > CERT_MAX_TTL_S || iat > now_s + GRANT_SKEW_S) return "cert lifetime must be 1 s to 90 days";
+    if (*until <= now_s) return "cert has expired: approve that device on the phone again";
+    memcpy(pub, raw, 32);
+    key_ident(pub, own);
+    return strcmp(own, kid) ? "cert is for another key" : NULL;
+}
+
 const char *bridge_grant_accept(const char *tok, size_t tok_len, const char *device_id, int64_t now_s) {
     reload(now_s);
     if (tok_len == 0 || tok_len > GRANT_MAX_TOKEN) return "grant missing or too long";
-    const char *dot = memchr(tok, '.', tok_len);
-    if (!dot) return "grant is not payload.signature";
 
     static uint8_t payload[GRANT_MAX_TOKEN];
     uint8_t sig[65];
-    size_t pl = b64any_decode(tok, (size_t)(dot - tok), payload, sizeof payload);
-    if (pl == 0 || !json_validate_doc((const char *)payload, pl)) return "grant payload is not base64url JSON";
-    if (b64any_decode(dot + 1, tok_len - (size_t)(dot + 1 - tok), sig, sizeof sig) != 64) return "grant signature is not 64 bytes";
+    size_t pl = 0;
+    const char *why = unpack(tok, tok_len, payload, sizeof payload, &pl, sig);
+    if (why) return why;
 
     const char *p = (const char *)payload;
     char kid[24], jti[64]; size_t x = 0;
-    long long v = 0, iat = 0, exp = 0;
+    long long v = 0, iat = 0, exp = 0, until = INT64_MAX;
     if (json_get_i64(p, pl, "v", &v) != 1 || v != 1) return "unsupported grant version";
     if (!json_get_str_decoded(p, pl, "kid", kid, sizeof kid, &x)) return "grant without kid";
     if (!json_get_str_decoded(p, pl, "jti", jti, sizeof jti, &x) || x == 0) return "grant without jti";
     if (json_get_i64(p, pl, "iat", &iat) != 1 || json_get_i64(p, pl, "exp", &exp) != 1) return "grant without iat/exp";
 
     // Signature first: nothing below is believed until the key vouches for it.
+    // `k`: the entry of the key file this rests on, the signer's own or its phone's.
     const gkey_t *k = find_key(kid);
-    if (!k) return "grant signed by a key this machine does not trust";
-    if (crypto_ed25519_check(sig, k->pub, payload, pl) != 0) return "grant signature does not verify";
+    uint8_t pub[32];
+    if (k) memcpy(pub, k->pub, 32);
+    else if ((why = vouched(p, pl, kid, now_s, pub, &k, &until))) return why;
+    if (crypto_ed25519_check(sig, pub, payload, pl) != 0) return "grant signature does not verify";
 
     if (iat < 0 || exp <= iat || exp - iat > GRANT_MAX_TTL_S) return "grant lifetime must be 1 s to 24 h";
     if (iat > now_s + GRANT_SKEW_S) return "grant is dated in the future";
@@ -255,8 +293,8 @@ const char *bridge_grant_accept(const char *tok, size_t tok_len, const char *dev
         if (l->exp < slot->exp) slot = l;                                // free, else soonest to expire
     }
     snprintf(slot->jti, sizeof slot->jti, "%s", jti);
-    snprintf(slot->kid, sizeof slot->kid, "%s", kid);
-    slot->exp = (int64_t)exp;
+    snprintf(slot->kid, sizeof slot->kid, "%s", k->kid);    // gone with that entry
+    slot->exp = (int64_t)(exp < until ? exp : until);
     return NULL;
 }
 

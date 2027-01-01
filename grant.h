@@ -12,6 +12,12 @@
 // after a reconnect is harmless). token = b64url(payload) "." b64url(sig64),
 // sig over the payload bytes as sent. payload:
 //   {"v":1,"jti":"grt_…","kid":"key_…","devices":["dev_…"],"iat":S,"exp":S}
+// A key that is not in the file may sign too if a phone that is vouches for
+// it: the payload then also has "cert", a token of the same form whose payload
+// is {"v":1,"typ":"key","kid":<phone's>,"pub","kind","iat","exp"}, at most 90
+// days. One step only: a vouched key vouches for nobody. Nothing is stored
+// here for it, and it ends with the cert or with the phone's entry.
+//
 // The bridge keeps verified grants in memory; every backend frame that acts
 // on the machine (all but the few listed at bridge_grant_gated) passes only
 // while one is unexpired. Work already started is not cut off at expiry.
@@ -41,6 +47,8 @@
 #define GRANT_MAX_TTL_S    (24 * 3600)
 #define GRANT_SKEW_S       60
 #define GRANT_MAX_TOKEN    4096
+#define CERT_MAX_TOKEN     1024
+#define CERT_MAX_TTL_S     (90 * 24 * 3600)
 
 typedef enum { GRANT_OFF = 0, GRANT_LOG, GRANT_ENFORCE } grant_mode_t;
 

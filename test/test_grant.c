@@ -46,6 +46,23 @@ static void mint(char *tok, size_t cap, const uint8_t sk[64], const char *kid, c
     b64url(sig, 64, b, sizeof b);
     snprintf(tok, cap, "%s.%s", a, b);
 }
+
+// A phone's word for another key, and a grant by that key carrying it.
+static void mint_cert(char *tok, size_t cap, const uint8_t sk[64], const char *by, const uint8_t pub[32], const char *typ, long long iat, long long exp) {
+    char payload[512], p[64], a[800], b[128]; uint8_t sig[64];
+    b64url(pub, 32, p, sizeof p);
+    int n = snprintf(payload, sizeof payload, "{\"v\":1,\"typ\":\"%s\",\"kid\":\"%s\",\"pub\":\"%s\",\"kind\":\"web\",\"iat\":%lld,\"exp\":%lld}", typ, by, p, iat, exp);
+    crypto_ed25519_sign(sig, sk, (const uint8_t *)payload, (size_t)n);
+    b64url((const uint8_t *)payload, (size_t)n, a, sizeof a); b64url(sig, 64, b, sizeof b);
+    snprintf(tok, cap, "%s.%s", a, b);
+}
+static void mint_with(char *tok, size_t cap, const uint8_t sk[64], const char *kid, const char *cert, long long iat) {
+    char payload[1500], a[2100], b[128]; uint8_t sig[64];
+    int n = snprintf(payload, sizeof payload, "{\"v\":1,\"jti\":\"c1\",\"kid\":\"%s\",\"cert\":\"%s\",\"devices\":[\"dev_me\"],\"iat\":%lld,\"exp\":%lld}", kid, cert, iat, iat + 600);
+    crypto_ed25519_sign(sig, sk, (const uint8_t *)payload, (size_t)n);
+    b64url((const uint8_t *)payload, (size_t)n, a, sizeof a); b64url(sig, 64, b, sizeof b);
+    snprintf(tok, cap, "%s.%s", a, b);
+}
 #define ACCEPT(t, now) bridge_grant_accept((t), strlen(t), "dev_me", (now))
 
 #define PAIR_VEC_COMMIT "f702cdf1bf72bebee09fbe0127e88241b370d9f38fdb3056dc273d03af6eeeae"
@@ -160,7 +177,39 @@ int main(void) {
     // A grant exactly as the phone app signs it (mobile src/lib/grantCrypto.test.ts holds the same token).
     { char *a[] = { "trust", "add", "ebVWLo_mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ", "-y" }; cmd_trust(4, a); }
     bridge_grant_load();
-    CHECK(ACCEPT("eyJ2IjoxLCJqdGkiOiJncnRfcGhvbmUiLCJraWQiOiJrZXlfN2I2YTE0MDVlNDdiIiwiZGV2aWNlcyI6WyJkZXZfbWUiXSwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDA2MDB9.NhDOHlfNZeuUrAJADsYysN3eJjh9U12WGXPRHFy1qt3rCykmaT85O8iOVNXVjn7tN_VNrRiUbYxDoq8f38gsAQ", 1800000000) == NULL, "a grant signed by the phone app verifies");
+    CHECK(ACCEPT("eyJ2IjoxLCJqdGkiOiJncnRfcGhvbmUiLCJraWQiOiJrZXlfN2I2YTE0MDVlNDdiIiwiZGV2aWNlcyI6WyJkZXZfbWUiXSwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwODY0MDB9.TCEttGOgPtdmwzUiDtidr2i3r5c-XXqB8hC4_sC3StUl_jtzxr-5c_TwZga_52wbWP1qR5k6ymYHLt0MjjieCg", 1800000000) == NULL, "a grant signed by the phone app verifies");
+    CHECK(ACCEPT("eyJ2IjoxLCJqdGkiOiJncnRfd2ViIiwia2lkIjoia2V5XzZlNWUzNmE5NjMzYiIsImNlcnQiOiJleUoySWpveExDSjBlWEFpT2lKclpYa2lMQ0pyYVdRaU9pSnJaWGxmTjJJMllURTBNRFZsTkRkaUlpd2ljSFZpSWpvaU1tbHVjRmQzVEdkRVgyOVdXa1prTVMxNE1ISnZhVXRvYkVSUFZqZHhRbkpzVDB4QlZqZGxMV0ZrUVNJc0ltdHBibVFpT2lKM1pXSWlMQ0pwWVhRaU9qRTRNREF3TURBd01EQXNJbVY0Y0NJNk1UZ3dOemMzTmpBd01IMC5VVWI3UkhPRW9WUU42Skp1NTMwd3JzQlMwYzBKSno1VWJWUHJyMEhoM0ljVUNTeEk2RXRNRGF1NHBvX0FtMXR6aXNDSnFyV1gwbTdSdXNSNTE0X1VEdyIsImRldmljZXMiOlsiZGV2X21lIl0sImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDg2NDAwfQ.IkV2AGXPK6_3eANZ5fxvyHCflK4zOV3fT_gv9ZEPG9XsrK4hV1Xtn51c0M_OzFKNTLx9N5czZigWeiOmcCQWCQ", 1800000000) == NULL, "and one by a browser it vouches for");
+
+    printf("a device the phone vouches for\n");
+    { const long long T = 2100000000, DAY = 86400; char cert[1000], g[3000];
+      uint8_t sk3[64], pub3[32]; char kid3[24]; memset(seed, 11, 32); crypto_ed25519_key_pair(sk3, pub3, seed); kid_of(pub3, kid3);
+      write_keys("enforce", pub);
+      mint_cert(cert, sizeof cert, sk, kid, pub2, "key", T, T + 300);
+      mint_with(g, sizeof g, sk2, kid2, cert, T);
+      CHECK(ACCEPT(g, T) == NULL && bridge_grant_live(T + 299), "its grant is accepted");
+      CHECK(!bridge_grant_live(T + 300), "and ends with the cert, not after");
+      CHECK(ACCEPT(g, T + 300) != NULL, "expired cert");
+      mint_with(g, sizeof g, sk3, kid3, cert, T);
+      CHECK(ACCEPT(g, T) != NULL, "cert of another key");
+      mint_with(g, sizeof g, sk3, kid2, cert, T);
+      CHECK(ACCEPT(g, T) != NULL, "right cert, signed by another key");
+      mint_cert(cert, sizeof cert, sk3, kid, pub2, "key", T, T + 300); mint_with(g, sizeof g, sk2, kid2, cert, T);
+      CHECK(ACCEPT(g, T) != NULL, "cert forged in the phone's name");
+      mint_cert(cert, sizeof cert, sk2, kid2, pub3, "key", T, T + 300); mint_with(g, sizeof g, sk3, kid3, cert, T);
+      CHECK(ACCEPT(g, T) != NULL, "a vouched key vouches for nobody");
+      mint_cert(cert, sizeof cert, sk, kid, pub2, "key", T, T + 91 * DAY); mint_with(g, sizeof g, sk2, kid2, cert, T);
+      CHECK(ACCEPT(g, T) != NULL, "cert longer than 90 days");
+      mint_cert(cert, sizeof cert, sk, kid, pub2, "x", T, T + 300); mint_with(g, sizeof g, sk2, kid2, cert, T);
+      CHECK(ACCEPT(g, T) != NULL, "another signed statement is no cert");
+      mint_cert(cert, sizeof cert, sk, kid, pub2, "key", T, T + DAY); mint_with(g, sizeof g, sk2, kid2, cert, T);
+      CHECK(ACCEPT(cert, T) != NULL, "a cert is no grant");
+      CHECK(ACCEPT(g, T) == NULL, "accepted again");
+      write_keys("enforce", pub3);
+      CHECK(!bridge_grant_live(T + 2), "ends when the phone is removed");
+      // A browser in the key file is trusted for itself only.
+      FILE *f = fopen(keyfile, "w"); char p[64]; b64url(pub, 32, p, sizeof p);
+      fprintf(f, "{\"mode\":\"enforce\",\"keys\":[{\"kind\":\"web\",\"label\":\"t\",\"pub\":\"%s\"}]}", p); fclose(f);
+      CHECK(ACCEPT(g, T + 4) != NULL, "only a phone vouches"); }
 
     // Pairing: fixed vector, the same one the phone's test uses.
     { uint8_t nb[16], np[16], pub[32], c[32]; char code[PAIR_CODE + 1], other[PAIR_CODE + 1], hex[65];
