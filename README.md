@@ -339,6 +339,7 @@ backend may act here only while a grant signed by one of your own devices is
 live. Local-only file, never written by the wire. No file ⇒ today's behaviour.
 
 ```sh
+todoforai-bridge trust pair             # your phone's key: compare the code, accept here
 todoforai-bridge trust add <PUBKEY> --kind mobile --label "My phone"
 todoforai-bridge trust list
 todoforai-bridge trust mode enforce     # first key starts in "log"

@@ -76,7 +76,9 @@ const char *bridge_grant_trust(const uint8_t pub[32], const char *kind, const ch
 // alphabet of the login code (no 0/O/1/I), shown as ABCD-EFGH. A relay
 // that swaps the key had to choose it before step 3 and had to fix the
 // phone's view of Nb in step 1, so the two codes match by luck only: one in
-// 2^40. The person at the machine compares and confirms.
+// 2^40. The person at the machine compares and
+// confirms, only there: a yes from the phone would come through the relay.
+// The machine then reports the outcome, so the phone knows to sign for it.
 #define PAIR_NONCE 16
 #define PAIR_CODE 8
 #define PAIR_ALPHABET "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"

@@ -403,11 +403,18 @@ int cmd_trust_pair(int argc, char **argv) {
     bridge_pair_code(creds.device_id, kind, pub, nb, np, code);
 
     char ans[8];
+    const char *why;
     printf("\n  %.4s-%s\n\n%s (%s) must show the same code.\nPress Enter if it does, or type n: ", code, code + 4, label[0] ? label : "Your device", kind);
     fflush(stdout);
-    if (!fgets(ans, sizeof ans, stdin) || (ans[0] != '\n' && ans[0] != 'y' && ans[0] != 'Y')) { printf("not paired\n"); return 1; }
-    const char *why = bridge_grant_trust(pub, kind, label);
+    if (!fgets(ans, sizeof ans, stdin) || (ans[0] != '\n' && ans[0] != 'y' && ans[0] != 'Y')) why = "not paired";
+    else why = bridge_grant_trust(pub, kind, label);
+
+    // The decision is made and kept here; the phone is only told, so it knows whether to sign for us.
+    snprintf(extra, sizeof extra, ",\"commit\":\"%s\",\"accepted\":%s", commit_s, why ? "false" : "true");
+    int told = pair_rpc(addr, &creds, "cli.pair.finish", extra, resp, sizeof resp) == 0;
     if (why) { fprintf(stderr, "error: %s\n", why); return 1; }
+    if (!told) { fprintf(stderr, "The key is saved, but your phone does not know it. Run `todoforai-bridge trust pair` again.\n"); return 1; }
+    printf("Your phone should now say it is paired. If it does not, run this again with its screen open.\n");
     if (bridge_grant_mode() != GRANT_ENFORCE)
         printf("\nMode is log: nothing is refused yet, the bridge only reports what it would refuse.\n"
                "Once your phone's grants arrive as expected, turn protection on:\n  todoforai-bridge trust mode enforce\n");
