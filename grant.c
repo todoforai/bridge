@@ -317,7 +317,7 @@ const char *bridge_grant_accept(const char *tok, size_t tok_len, const char *dev
 // its frame. Listed is what may be there; a field added later is refused.
 static int order_field_ok(const char *k, size_t n) {
     static const char *const OK[] = {
-        "type", "blockId", "cmdB64", "order", "timeoutMs", "output", "noInput", "timeZone",
+        "type", "blockId", "cmdB64", "order", "token", "timeoutMs", "output", "noInput", "timeZone",
         "todoId", "agentSettingsId", "modelId", "groupTag", "projectId",
         "frontendId", "frontendKind", "chatMessageId", "chatBlockId",
     };

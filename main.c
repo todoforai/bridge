@@ -1679,9 +1679,17 @@ static void park_step(edge_t *e, session_t *s, int password_prompt, const char *
 
 // BridgeHandler prefixes owner TODO runs with this exact export. Shared runs
 // carry an additional actor assignment and are not eligible for local RUN.
-static void owner_run_token(char out[80], const char *cmd) {
+// A signed command (grant.h) cannot be prefixed: its token is the frame's "token".
+static void owner_run_token(char out[80], const char *cmd, const char *msg, size_t msg_len) {
     static const char prefix[] = "export TODOFORAI_API_TOKEN=dst_";
+    const char *t; size_t tl;
     out[0] = 0;
+    if (json_get_str(msg, msg_len, "token", &t, &tl)) {
+        if (tl != 68 || memcmp(t, "dst_", 4)) return;
+        for (size_t i = 4; i < tl; i++) if (!strchr("0123456789abcdef", t[i]) || !t[i]) return;
+        memcpy(out, t, 68); out[68] = 0;
+        return;
+    }
     if (strncmp(cmd, prefix, sizeof prefix - 1)) return;
     const char *hex = cmd + sizeof prefix - 1;
     if (strspn(hex, "0123456789abcdef") != 64 || strncmp(hex + 64, ";\n", 2)) return;
@@ -3346,7 +3354,7 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
         s->deadline_ms = timeout_ms > 0 ? monotonic_ms() + timeout_ms : 0;
 
         if (e->local_token) strcpy(s->run_token, e->local_token);
-        else owner_run_token(s->run_token, cmd);
+        else owner_run_token(s->run_token, cmd, msg, msg_len);
         // Resolve this RUN's output policy from `output` (safe|wide|full|raw).
         // Absent ⇒ "safe". The bridge owns head/tail cut + line cap from here;
         // the backend just concatenates the OUTPUT frames we emit.
@@ -3356,8 +3364,8 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
         // Trailing `| tail -N` → bridge-side cut (see strip_trailing_tail).
         // cmd.exe has no tail; leave that dialect alone.
         // Background-capable runs keep the pipeline literal: the task file
-        // must hold what the command itself prints.
-        if (!s->cmd_mode && !bg_now && !bg_park && ob_tail_strip_ok(&s->ob)) {
+        // must hold what the command itself prints. A signed command runs as signed.
+        if (!s->cmd_mode && json_get_type(msg, msg_len, "order") == JT_NONE && !bg_now && !bg_park && ob_tail_strip_ok(&s->ob)) {
             size_t plen = 0;
             long tl = strip_trailing_tail(cmd, cmd_len, &plen);
             if (tl > 0) { cmd_len = plen; ob_set_tail_lines(&s->ob, tl); }

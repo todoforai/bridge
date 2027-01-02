@@ -56,7 +56,7 @@ int main(void) {
     memset(seed, 3, 32); crypto_ed25519_key_pair(sk, pub, seed);
     b64url(pub, 32, pub_s, sizeof pub_s);
 
-    g_max_sessions = 2;
+    g_max_sessions = 8;
     edge_t *e = calloc(1, sizeof *e);
     e->sessions = calloc((size_t)g_max_sessions, sizeof *e->sessions);
     e->noise.handshake_done = 1;
@@ -108,9 +108,9 @@ int main(void) {
     {
         #define ECHO_B64 "ZWNobyBoaQ=="          // echo hi
         char order[1200], f[1800]; uint8_t c[64]; char hex[65];
-        static const char MSG[] = "todoforai-cmd-v1\0echo hi";
-        crypto_sha512(c, (const uint8_t *)MSG, sizeof MSG - 1);
-        for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", c[i]);
+        #define HASH(cmd) do { static const char m_[] = "todoforai-cmd-v1\0" cmd; crypto_sha512(c, (const uint8_t *)m_, sizeof m_ - 1); \
+            for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", c[i]); } while (0)
+        HASH("echo hi");
         #define MINT(ver, typ, dev, from, to) do { \
             n = snprintf(payload, sizeof payload, "{\"v\":%d,\"typ\":\"%s\",\"jti\":\"o\",\"kid\":\"key_%02x%02x%02x%02x%02x%02x\",\"devices\":[\"%s\"],\"cmd\":\"%s\",\"iat\":%lld,\"exp\":%lld}", \
                 ver, typ, h[0], h[1], h[2], h[3], h[4], h[5], dev, hex, (long long)(from), (long long)(to)); \
@@ -139,6 +139,22 @@ int main(void) {
         MINT(1, "cmd", "dev_me", t, t + 600);             CHECK(TRY(ECHO_B64, "") == 0, "a v1 payload");
         uint8_t was = sk[0]; sk[0] ^= 8; MINT(2, "cmd", "dev_me", t, t + 600); sk[0] = was;
         CHECK(TRY(ECHO_B64, "") == 0, "signed by another key");
+
+        // Past the gate it must still be the signed bytes: no output mode may cut its `| tail` off.
+        HASH("seq 3 | tail -1"); MINT(2, "cmd", "dev_me", t, t + 600);
+        static const char *const MODES[] = { "safe", "wide", "full", "raw" };
+        int cut = 0, runs = 0, tok = 0;
+        for (int m = 0; m < 4; m++) {
+            snprintf(f, sizeof f, "{\"type\":\"run\",\"blockId\":\"m%d\",\"cmdB64\":\"c2VxIDMgfCB0YWlsIC0x\",\"output\":\"%s\",\"token\":\"dst_%064d\",\"order\":\"%s\"}", m, MODES[m], 7, order);
+            feed(e, f);
+            for (int i = 0; i < g_max_sessions; i++) {
+                session_t *s = &e->sessions[i]; char id[8]; snprintf(id, sizeof id, "m%d", m);
+                if (!s->active || s->run_block_id_len != 2 || memcmp(s->run_block_id, id, 2)) continue;
+                runs++; cut += s->ob.tail_lines != 0; tok += strlen(s->run_token) == 68;
+            }
+        }
+        CHECK(runs == 4 && !cut, "runs as signed in every output mode");
+        CHECK(tok == 4, "with the run's own token, given beside it");
     }
 
     printf("log\n");
