@@ -218,6 +218,13 @@ test-grant: | build
 	    ed25519/monocypher-ed25519.c $(CORE)/noise/vendor/monocypher.c policy.c json.c
 	./build/test-grant
 
+# Sign-in from a terminal goes on to pair the owner's phone. Includes subcmd.c
+# with the backend replaced.
+test-pair-login: | build
+	$(CC) -O0 -g -w -iquote . -I$(CORE)/noise -I$(CORE)/cli -I$(CORE)/login -o build/test-pair-login test/test_pair_login.c grant.c \
+	    ed25519/monocypher-ed25519.c $(CORE)/noise/vendor/monocypher.c $(CORE)/noise/noise.c policy.c json.c
+	./build/test-pair-login
+
 # The gate in the daemon: refused frames answer in their caller's shape, a
 # grant frame opens it. Includes main.c with the Noise send shimmed.
 .PHONY: test-grant-gate
