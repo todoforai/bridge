@@ -180,6 +180,16 @@ int main(void) {
     CHECK(ACCEPT("eyJ2IjoxLCJqdGkiOiJncnRfcGhvbmUiLCJraWQiOiJrZXlfN2I2YTE0MDVlNDdiIiwiZGV2aWNlcyI6WyJkZXZfbWUiXSwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwODY0MDB9.TCEttGOgPtdmwzUiDtidr2i3r5c-XXqB8hC4_sC3StUl_jtzxr-5c_TwZga_52wbWP1qR5k6ymYHLt0MjjieCg", 1800000000) == NULL, "a grant signed by the phone app verifies");
     CHECK(ACCEPT("eyJ2IjoxLCJqdGkiOiJncnRfd2ViIiwia2lkIjoia2V5XzZlNWUzNmE5NjMzYiIsImNlcnQiOiJleUoySWpveExDSjBlWEFpT2lKclpYa2lMQ0pyYVdRaU9pSnJaWGxmTjJJMllURTBNRFZsTkRkaUlpd2ljSFZpSWpvaU1tbHVjRmQzVEdkRVgyOVdXa1prTVMxNE1ISnZhVXRvYkVSUFZqZHhRbkpzVDB4QlZqZGxMV0ZrUVNJc0ltdHBibVFpT2lKM1pXSWlMQ0pwWVhRaU9qRTRNREF3TURBd01EQXNJbVY0Y0NJNk1UZ3dOemMzTmpBd01IMC5VVWI3UkhPRW9WUU42Skp1NTMwd3JzQlMwYzBKSno1VWJWUHJyMEhoM0ljVUNTeEk2RXRNRGF1NHBvX0FtMXR6aXNDSnFyV1gwbTdSdXNSNTE0X1VEdyIsImRldmljZXMiOlsiZGV2X21lIl0sImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDg2NDAwfQ.IkV2AGXPK6_3eANZ5fxvyHCflK4zOV3fT_gv9ZEPG9XsrK4hV1Xtn51c0M_OzFKNTLx9N5czZigWeiOmcCQWCQ", 1800000000) == NULL, "and one by a browser it vouches for");
 
+    { // A tfa-wait check exactly as the phone app signs it and the backend sends it.
+      static const char F[] = "{\"type\":\"run\",\"blockId\":\"b\",\"cmdB64\":\"%s\",\"order\":\"%s\"}";
+      static const char C[] = "bz0kKG1rdGVtcCk7IGU9JChta3RlbXApOyAoCmVjaG8gaGkKKSA8Ii9kZXYvbnVsbCIgPiIkbyIgMj4iJGUiOyByYz0kPzsgY2F0ICIkbyI7IGVjaG87IGVjaG8gX19URkFfV0FUQ0hfNDNmNDM5NzhjYmFhMDIxN19fOyB0YWlsIC1jIDE1MDAgIiRlIjsgcm0gLWYgIiRvIiAiJGUiOyBleGl0ICRyYw==";
+      static const char O[] = "eyJ2IjoyLCJ0eXAiOiJjbWQiLCJqdGkiOiJjbWRfcGhvbmUiLCJraWQiOiJrZXlfN2I2YTE0MDVlNDdiIiwiZGV2aWNlcyI6WyJkZXZfbWUiXSwiY21kIjoiNjFhYWMzOTkwMTdmY2E2ZGU1MTdmMDIzMjY0NTNmMTVjMjFmZDgwNDBhZWQ1ZTY3MDM2NjY4ZTFmYTcyMjU3YyIsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAyNTkyMDAwfQ.hywkqiLQm0tYWVkhz1TA4ImfHnKDwFy2pzSm7f9kEmGYAWhg1t_R5Uq5cWw3Jmcpa3W69GjWR_wzkd8tNfi6AA";
+      char f[2000]; int n = snprintf(f, sizeof f, F, C, O);
+      CHECK(bridge_order_check(f, (size_t)n, "dev_me", 1800000000 + 29 * 86400) == NULL, "a check signed by the phone app runs on day 29");
+      CHECK(bridge_order_check(f, (size_t)n, "dev_me", 1800000000 + 30 * 86400) != NULL, "and not on day 30");
+      n = snprintf(f, sizeof f, F, "ZWNobyBoaQ==", O);
+      CHECK(bridge_order_check(f, (size_t)n, "dev_me", 1800000000) != NULL, "nor does its bare command"); }
+
     printf("a device the phone vouches for\n");
     { const long long T = 2100000000, DAY = 86400; char cert[1000], g[3000];
       uint8_t sk3[64], pub3[32]; char kid3[24]; memset(seed, 11, 32); crypto_ed25519_key_pair(sk3, pub3, seed); kid_of(pub3, kid3);
