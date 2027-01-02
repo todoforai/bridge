@@ -86,7 +86,7 @@
 #define ORDER_MAX_TTL_S    (31 * 24 * 3600)
 #define CERT_MAX_TOKEN     1024
 #define CERT_MAX_TTL_S     (90 * 24 * 3600)
-#define GRANT_MAX_REVOKED  64
+#define GRANT_MAX_REVOKED  256
 #define TRUST_MAX_TOKEN    16384
 
 typedef enum { GRANT_OFF = 0, GRANT_LOG, GRANT_ENFORCE } grant_mode_t;

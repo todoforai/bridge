@@ -352,13 +352,15 @@ int bridge_grant_gated(const char *t, size_t n) {
     #undef P
 }
 
-static int devices_include(const char *payload, size_t len, const char *device_id) {
+// Is this machine among "devices"? `alone`: it has to be the only one.
+static int devices_include(const char *payload, size_t len, const char *device_id, int alone) {
     const char *arr; size_t al, pos = 0; const char *v; size_t vl; json_type_t t;
     size_t dl = strlen(device_id);
+    int n = 0, here = 0;
     if (!json_get_arr(payload, len, "devices", &arr, &al)) return 0;
-    while (json_arr_iter(arr, al, &pos, &v, &vl, &t) == 1)
-        if (t == JT_STR && vl == dl && memcmp(v, device_id, dl) == 0) return 1;
-    return 0;
+    for (; json_arr_iter(arr, al, &pos, &v, &vl, &t) == 1; n++)
+        if (t == JT_STR && vl == dl && memcmp(v, device_id, dl) == 0) here = 1;
+    return here && (!alone || n == 1);
 }
 
 // "b64url(payload).b64url(sig)" → the payload, which must be JSON. NULL = ok.
@@ -438,7 +440,7 @@ static const char *verify(const char *tok, size_t tok_len, int version, int64_t 
     if (iat < 0 || exp <= iat || exp - iat > max_ttl) return "grant lifetime is out of range";
     if (iat > now_s + GRANT_SKEW_S) return "grant is dated in the future";
     if (exp <= now_s) return "grant has expired";
-    if (!device_id || !devices_include(p, pl, device_id)) return "grant is for other machines";
+    if (!device_id || !devices_include(p, pl, device_id, version == 2)) return "grant is for other machines";
     // The phone is ahead of what this machine was given of its trust list: the backend holds a revocation back.
     long long trust = 0;
     if (json_get_i64(p, pl, "trust", &trust) < 0) return "grant with a bad \"trust\"";
@@ -535,13 +537,24 @@ static int ensure_dir(const char *dir) {
 #endif
 }
 
-static int trust_lock(void) {
 #ifdef _WIN32
-    return 0;
-#else
+static HANDLE trust_lock_h = INVALID_HANDLE_VALUE;
+#endif
+
+static int trust_lock(void) {
     char dir[1000], lpath[1040];
     if (bridge_config_dir(dir, sizeof dir) != 0 || ensure_dir(dir) != 0) return -1;
     if (snprintf(lpath, sizeof lpath, "%s/trusted-keys.lock", dir) >= (int)sizeof lpath) return -1;
+#ifdef _WIN32
+    // Shared with nobody while open; held for milliseconds, so a busy one is waited for.
+    for (int i = 0; i < 200; i++) {
+        HANDLE h = CreateFileA(lpath, GENERIC_WRITE, 0, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h != INVALID_HANDLE_VALUE) { trust_lock_h = h; return 0; }
+        if (GetLastError() != ERROR_SHARING_VIOLATION) return -1;
+        Sleep(10);
+    }
+    return -1;
+#else
     int fd = open(lpath, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (fd < 0) return -1;
     if (flock(fd, LOCK_EX) != 0) { close(fd); return -1; }
@@ -553,7 +566,7 @@ static void trust_unlock(int fd) {
 #ifndef _WIN32
     if (fd >= 0) { flock(fd, LOCK_UN); close(fd); }
 #else
-    (void)fd;
+    if (fd >= 0) { CloseHandle(trust_lock_h); trust_lock_h = INVALID_HANDLE_VALUE; }
 #endif
 }
 
@@ -610,16 +623,7 @@ static const char *merge_list(const char *p, size_t pl, const char *kid, int64_t
     if ((why = read_revoked(p, pl))) return why;
     if (is_revoked(kid)) return "a phone cannot revoke itself";
     if (!json_get_arr(p, pl, "keys", &arr, &al)) return "trust list missing keys";
-    while ((r = json_arr_iter(arr, al, &pos, &v, &vl, &t)) == 1) {
-        gkey_t k;
-        if ((why = read_key(v, vl, t, &k))) return why;
-        if (!valid_label(k.label, strlen(k.label))) return "trust list key has a bad label";
-        if (find_key(k.kid) || is_revoked(k.kid)) continue;
-        if (G.n >= GRANT_MAX_KEYS) return "too many keys";
-        G.keys[G.n++] = k;
-    }
-    if (r < 0) return "malformed \"keys\" array";
-    int n = 0;
+    int n = 0;                                                // first, as a key that goes makes room for its successor
     for (int i = 0; i < G.n; i++) {
         if (is_revoked(G.keys[i].kid)) continue;
         if (!strcmp(G.keys[i].kid, kid)) G.keys[i].seq = seq;
@@ -627,6 +631,16 @@ static const char *merge_list(const char *p, size_t pl, const char *kid, int64_t
         n++;
     }
     G.n = n;
+    while ((r = json_arr_iter(arr, al, &pos, &v, &vl, &t)) == 1) {
+        gkey_t k;
+        if ((why = read_key(v, vl, t, &k))) return why;
+        if (strcmp(k.kind, "mobile")) return "a trust list adds phones only";   // the rest: a cert, which ends
+        if (!valid_label(k.label, strlen(k.label))) return "trust list key has a bad label";
+        if (find_key(k.kid) || is_revoked(k.kid)) continue;
+        if (G.n >= GRANT_MAX_KEYS) return "too many keys";
+        G.keys[G.n++] = k;
+    }
+    if (r < 0) return "malformed \"keys\" array";
     return save() == 0 ? NULL : "cannot write " FILE_NAME;
 }
 

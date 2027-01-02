@@ -358,6 +358,9 @@ int main(void) {
       CHECK(ACCEPT(g, T + 1) != NULL, "revoked browser refused with a valid cert");
       snprintf(keys_j, sizeof keys_j, "[{\"pub\":\"%s\",\"kind\":\"web\",\"label\":\"b\"}]", p2);
       mint_trust(tl, sizeof tl, sk, kid, 5001, T, keys_j, NULL);
+      CHECK(bridge_trust_apply(tl, strlen(tl)) != NULL, "a list adds phones only");
+      snprintf(keys_j, sizeof keys_j, "[{\"pub\":\"%s\",\"kind\":\"mobile\",\"label\":\"b\"}]", p2);
+      mint_trust(tl, sizeof tl, sk, kid, 5001, T, keys_j, NULL);
       CHECK(bridge_trust_apply(tl, strlen(tl)) == NULL && ACCEPT(g, T + 1) != NULL, "another phone's later list does not undo it");
       CHECK(bridge_grant_trust(pub2, "web", "Revoked") != NULL, "nor does trusting it again");
 
@@ -402,6 +405,16 @@ int main(void) {
       { FILE *f = fopen(keyfile, "r"); char fb[16384]; size_t fn = fread(fb, 1, sizeof fb - 1, f); fb[fn] = 0; fclose(f);
         int c = 0, v = 0; for (char *q = fb; (q = strstr(q, "\"cli\"")); q++) c++; for (char *q = fb; (q = strstr(q, "key_0000000001")); q++) v++;
         CHECK(!st && !bad && c == 20 && v == 20, "daemon and CLI writing at once lose nothing"); }
+
+      // 11. Full: the key that goes makes room for its successor
+      while (1) { static uint8_t pk[32] = { 200 }; pk[0]++; if (bridge_grant_trust(pk, "cli", "c")) break; }
+      char gone[24]; kid_of((const uint8_t[32]){ 201 }, gone);
+      snprintf(rev_j, sizeof rev_j, "[\"%s\"]", gone);
+      snprintf(keys_j, sizeof keys_j, "[{\"pub\":\"%s\",\"kind\":\"mobile\",\"label\":\"new\"}]", "ERERERERERERERERERERERERERERERERERERERERERE");
+      mint_trust(tl, sizeof tl, sk3, kid3, 100, T + 2003, keys_j, NULL);
+      CHECK(bridge_trust_apply(tl, strlen(tl)) != NULL, "full: no room for one more");
+      mint_trust(tl, sizeof tl, sk3, kid3, 100, T + 2003, keys_j, rev_j);
+      CHECK(bridge_trust_apply(tl, strlen(tl)) == NULL, "full: one out, one in");
     }
 
     printf("%s\n", fails ? "FAILED" : "all ok");

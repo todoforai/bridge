@@ -183,6 +183,7 @@ int main(void) {
         feed(e, BLOCK_F); CHECK(last_has("GRANT_REQUIRED"), "and leaves the gate shut");
         order[10] = order[10] == 'A' ? 'B' : 'A'; CHECK(TRY(ECHO_B64, "") == 0, "tampered");
         MINT(2, "cmd", "dev_other", t, t + 600);          CHECK(TRY(ECHO_B64, "") == 0, "signed for another machine");
+        MINT(2, "cmd", "dev_me\",\"dev_b", t, t + 600);   CHECK(TRY(ECHO_B64, "") == 0, "signed for more than this machine");
         MINT(2, "cmd", "dev_me", t - 600, t - 1);         CHECK(TRY(ECHO_B64, "") == 0, "expired");
         MINT(2, "cmd", "dev_me", t, t + 32 * 86400);      CHECK(TRY(ECHO_B64, "") == 0, "longer than 31 days");
         MINT(2, "key", "dev_me", t, t + 600);             CHECK(TRY(ECHO_B64, "") == 0, "another signed statement");
