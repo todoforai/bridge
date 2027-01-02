@@ -12,6 +12,7 @@
 #  include <windows.h>
 #else
 #  include <fcntl.h>
+#  include <sys/file.h>
 #  include <unistd.h>
 #endif
 
@@ -36,6 +37,7 @@ static struct {
     int      n;
     gkey_t   keys[GRANT_MAX_KEYS];
     int64_t  seq;                     // monotonic version of last applied signed trust list
+    char     seq_hash[65];            // hex SHA-512 prefix (32 bytes) of last applied trust_list payload
     int      rn;
     char     revoked[GRANT_MAX_REVOKED][24];
     char     path[1024];
@@ -143,7 +145,7 @@ static void evict_live(void) {
 // ── trusted-keys.json ──────────────────────────────────────────────────────
 
 static void set_broken(const char *why) {
-    G.mode = GRANT_ENFORCE; G.n = 0; G.seq = 0; G.rn = 0;
+    G.mode = GRANT_ENFORCE; G.n = 0; G.seq = 0; G.seq_hash[0] = '\0'; G.rn = 0;
     snprintf(G.err, sizeof G.err, "%s", why);
 }
 
@@ -191,6 +193,8 @@ static void parse(const char *buf, size_t len) {
     int sr = json_get_i64(buf, len, "seq", &seq);
     if (sr < 0 || (sr == 1 && seq < 0)) { set_broken("bad \"seq\""); return; }
     G.seq = sr == 1 ? (int64_t)seq : 0;
+    size_t shl = 0;
+    if (!json_get_str_decoded(buf, len, "seqHash", G.seq_hash, sizeof G.seq_hash, &shl)) G.seq_hash[0] = '\0';
 
     const char *rv = NULL; size_t rvl = 0; json_type_t rvt;
     if (json_has_field(buf, len, "revoked", &rv, &rvl, &rvt)) {
@@ -232,7 +236,7 @@ void bridge_grant_load(void) {
     cand[0] = "/etc/todoforai/" FILE_NAME;
 #endif
     if (user_path(user, sizeof user) == 0) cand[1] = user;
-    G.mode = GRANT_OFF; G.n = 0; G.seq = 0; G.rn = 0; G.path[0] = '\0'; G.err[0] = '\0';
+    G.mode = GRANT_OFF; G.n = 0; G.seq = 0; G.seq_hash[0] = '\0'; G.rn = 0; G.path[0] = '\0'; G.err[0] = '\0';
     for (int i = 0; i < 2; i++) {
         if (!cand[i]) continue;
         int n = read_file(cand[i], buf, sizeof buf);
@@ -259,7 +263,8 @@ static void reload(int64_t now_s) {
 
 // Default is gated, so a frame type added later needs a grant until someone
 // decides otherwise. Exempt, and why:
-//   ping, grant            the protocol itself
+//   ping, grant,           the protocol itself
+//     trust_list
 //   detach, task_kill,     only stop or list what a grant already started
 //     task_list
 //   cdp_local_result,      answers to requests this machine's own user made
@@ -397,6 +402,28 @@ static int ensure_dir(const char *dir) {
 #endif
 }
 
+static int trust_lock(void) {
+#ifdef _WIN32
+    return 0;
+#else
+    char dir[1000], lpath[1040];
+    if (bridge_config_dir(dir, sizeof dir) != 0 || ensure_dir(dir) != 0) return -1;
+    if (snprintf(lpath, sizeof lpath, "%s/trusted-keys.lock", dir) >= (int)sizeof lpath) return -1;
+    int fd = open(lpath, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    if (flock(fd, LOCK_EX) != 0) { close(fd); return -1; }
+    return fd;
+#endif
+}
+
+static void trust_unlock(int fd) {
+#ifndef _WIN32
+    if (fd >= 0) { flock(fd, LOCK_UN); close(fd); }
+#else
+    (void)fd;
+#endif
+}
+
 static int save(void) {
     char path[1024], tmp[1056], dir[1000];
     if (bridge_config_dir(dir, sizeof dir) != 0 || user_path(path, sizeof path) != 0) return -1;
@@ -412,6 +439,7 @@ static int save(void) {
     if (!f) return -1;
     fprintf(f, "{\n  \"mode\": \"%s\",\n", G.mode == GRANT_ENFORCE ? "enforce" : "log");
     if (G.seq > 0) fprintf(f, "  \"seq\": %lld,\n", (long long)G.seq);
+    if (G.seq_hash[0]) fprintf(f, "  \"seqHash\": \"%s\",\n", G.seq_hash);
     fputs("  \"keys\": [", f);
     for (int i = 0; i < G.n; i++) {
         char pub[48], lab[400]; size_t u = 0;
@@ -428,6 +456,10 @@ static int save(void) {
         fputs("]", f);
     }
     fputs("\n}\n", f);
+    if (fflush(f) != 0) { fclose(f); remove(tmp); return -1; }
+#ifndef _WIN32
+    if (fsync(fileno(f)) != 0) { fclose(f); remove(tmp); return -1; }
+#endif
     if (fclose(f) != 0) { remove(tmp); return -1; }
 #ifdef _WIN32
     if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) { remove(tmp); return -1; }
@@ -438,8 +470,15 @@ static int save(void) {
     return 0;
 }
 
-const char *bridge_trust_apply(const char *tok, size_t tok_len, int64_t now_s) {
-    reload(now_s);
+static void payload_hash_hex(const uint8_t *payload, size_t pl, char out[65]) {
+    uint8_t h[64];
+    crypto_sha512(h, payload, pl);
+    for (int i = 0; i < 32; i++) snprintf(out + 2 * i, 3, "%02x", h[i]);
+    out[64] = '\0';
+}
+
+static const char *trust_apply_locked(const char *tok, size_t tok_len, int64_t now_s) {
+    bridge_grant_load();
     if (G.mode == GRANT_OFF) return "no trusted keys: pair a phone locally first";
     if (G.err[0]) return "key file is unusable";
     if (G.path[0] && !strncmp(G.path, "/etc/", 5)) return "keys are managed in /etc";
@@ -463,15 +502,22 @@ const char *bridge_trust_apply(const char *tok, size_t tok_len, int64_t now_s) {
     if (json_get_i64(p, pl, "iat", &iat) != 1 || iat < 0 || iat > now_s + GRANT_SKEW_S)
         return "trust list without valid iat";
 
+    // Older seq: silently ignore without state change (supports multi-signer chains on reconnect).
+    if ((int64_t)seq < G.seq) return NULL;
+
     // Signature first: must be signed by a non-revoked mobile key already trusted here.
     const gkey_t *signer = find_key(kid);
     if (!signer || strcmp(signer->kind, "mobile") != 0) return "trust list not signed by a trusted phone";
     if (is_revoked(kid)) return "trust list signer is revoked";
     if (crypto_ed25519_check(sig, signer->pub, payload, pl) != 0) return "trust list signature does not verify";
 
-    // Anti-rollback: same seq is an idempotent no-op (reconnect), older seq is refused.
-    if ((int64_t)seq == G.seq) return NULL;
-    if ((int64_t)seq < G.seq) return "trust list is older than current";
+    char phash[65];
+    payload_hash_hex(payload, pl, phash);
+    if ((int64_t)seq == G.seq) {
+        if (G.seq_hash[0] && strcmp(G.seq_hash, phash) != 0) return "trust list conflicts with current seq";
+        return NULL;
+    }
+    if ((int64_t)seq - G.seq > TRUST_MAX_SEQ_JUMP) return "trust list seq jump too large";
 
     const char *arr = NULL; size_t al = 0;
     if (!json_get_arr(p, pl, "keys", &arr, &al)) return "trust list missing keys";
@@ -530,6 +576,8 @@ const char *bridge_trust_apply(const char *tok, size_t tok_len, int64_t now_s) {
     char old_revoked[GRANT_MAX_REVOKED][24];
     int old_rn = G.rn;
     int64_t old_seq = G.seq;
+    char old_hash[65];
+    memcpy(old_hash, G.seq_hash, sizeof old_hash);
     memcpy(old_keys, G.keys, sizeof old_keys);
     memcpy(old_revoked, G.revoked, sizeof old_revoked);
 
@@ -538,6 +586,7 @@ const char *bridge_trust_apply(const char *tok, size_t tok_len, int64_t now_s) {
     memcpy(G.revoked, new_revoked, (size_t)new_rn * sizeof(new_revoked[0]));
     G.rn = new_rn;
     G.seq = (int64_t)seq;
+    memcpy(G.seq_hash, phash, sizeof G.seq_hash);
 
     if (save() != 0) {
         memcpy(G.keys, old_keys, sizeof old_keys);
@@ -545,11 +594,20 @@ const char *bridge_trust_apply(const char *tok, size_t tok_len, int64_t now_s) {
         memcpy(G.revoked, old_revoked, sizeof old_revoked);
         G.rn = old_rn;
         G.seq = old_seq;
+        memcpy(G.seq_hash, old_hash, sizeof G.seq_hash);
         return "cannot write " FILE_NAME;
     }
     G.loaded_s = now_s;
     evict_live();
     return NULL;
+}
+
+const char *bridge_trust_apply(const char *tok, size_t tok_len, int64_t now_s) {
+    int lfd = trust_lock();
+    if (lfd < 0) return "cannot lock trust file";
+    const char *why = trust_apply_locked(tok, tok_len, now_s);
+    trust_unlock(lfd);
+    return why;
 }
 
 static void list(void) {
@@ -578,19 +636,23 @@ static int usable(void) {
 
 const char *bridge_grant_trust(const uint8_t pub[32], const char *kind, const char *label) {
     gkey_t k; memset(&k, 0, sizeof k);
+    int lfd = trust_lock();
+    if (lfd < 0) return "cannot lock trust file";
     bridge_grant_load();
-    if (!usable()) return "the key file is not writable here";
-    if (!valid_kind(kind) || strlen(label) >= sizeof k.label) return "bad kind or label";
+    if (!usable()) { trust_unlock(lfd); return "the key file is not writable here"; }
+    if (!valid_kind(kind) || strlen(label) >= sizeof k.label) { trust_unlock(lfd); return "bad kind or label"; }
     memcpy(k.pub, pub, 32);
     key_ident(k.pub, k.kid);
+    if (is_revoked(k.kid)) { trust_unlock(lfd); return "key is revoked"; }
     snprintf(k.kind, sizeof k.kind, "%s", kind);
     snprintf(k.label, sizeof k.label, "%s", label);
     if (!find_key(k.kid)) {
-        if (G.n >= GRANT_MAX_KEYS) return "too many keys";
+        if (G.n >= GRANT_MAX_KEYS) { trust_unlock(lfd); return "too many keys"; }
         if (G.mode == GRANT_OFF) G.mode = GRANT_LOG;      // first key: observe before refusing
         G.keys[G.n++] = k;
-        if (save() != 0) return "cannot write " FILE_NAME;
+        if (save() != 0) { trust_unlock(lfd); return "cannot write " FILE_NAME; }
     }
+    trust_unlock(lfd);
     list();
     printf("a running bridge picks this up within a second\n");
     return NULL;
@@ -647,21 +709,34 @@ int cmd_trust(int argc, char **argv) {
         if (why) { fprintf(stderr, "error: %s\n", why); return 1; }
         return 0;
     } else if (!strcmp(sub, "remove") && argc == 3) {
+        int lfd = trust_lock();
+        if (lfd < 0) { fprintf(stderr, "error: cannot lock trust file\n"); return 1; }
+        bridge_grant_load();
+        if (!usable()) { trust_unlock(lfd); return 1; }
         int at = -1;
         for (int i = 0; i < G.n; i++) if (!strcmp(G.keys[i].kid, argv[2])) at = i;
-        if (at < 0) { fprintf(stderr, "error: no trusted key %s\n", argv[2]); return 1; }
+        if (at < 0) { trust_unlock(lfd); fprintf(stderr, "error: no trusted key %s\n", argv[2]); return 1; }
         if (G.n == 1 && G.mode == GRANT_ENFORCE)
             printf("warning: last key removed in enforce mode: the backend can no longer act here\n");
         memmove(&G.keys[at], &G.keys[at + 1], (size_t)(G.n - at - 1) * sizeof G.keys[0]);
         G.n--;
+        int err = save();
+        trust_unlock(lfd);
+        if (err != 0) { fprintf(stderr, "error: cannot write %s: %s\n", FILE_NAME, strerror(errno)); return 1; }
     } else if (!strcmp(sub, "mode") && argc == 3 && (!strcmp(argv[2], "log") || !strcmp(argv[2], "enforce"))) {
+        int lfd = trust_lock();
+        if (lfd < 0) { fprintf(stderr, "error: cannot lock trust file\n"); return 1; }
+        bridge_grant_load();
+        if (!usable()) { trust_unlock(lfd); return 1; }
         grant_mode_t m = !strcmp(argv[2], "log") ? GRANT_LOG : GRANT_ENFORCE;
-        if (m == GRANT_ENFORCE && G.n == 0) { fprintf(stderr, "error: add a key before enforcing\n"); return 1; }
+        if (m == GRANT_ENFORCE && G.n == 0) { trust_unlock(lfd); fprintf(stderr, "error: add a key before enforcing\n"); return 1; }
         G.mode = m;
+        int err = save();
+        trust_unlock(lfd);
+        if (err != 0) { fprintf(stderr, "error: cannot write %s: %s\n", FILE_NAME, strerror(errno)); return 1; }
     } else {
         fputs(USAGE, stderr); return 2;
     }
-    if (save() != 0) { fprintf(stderr, "error: cannot write %s: %s\n", FILE_NAME, strerror(errno)); return 1; }
     list();
     printf("a running bridge picks this up within a second\n");
     return 0;

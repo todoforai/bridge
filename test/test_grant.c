@@ -324,10 +324,22 @@ int main(void) {
       mint_with(g, sizeof g, sk2, kid2, cert, T + 7);
       CHECK(ACCEPT(g, T + 7) != NULL, "revoked browser refused even with fresh cert");
 
-      // Rollback to seq=1 refused (both by seq and because Phone 1 was removed)
+      // Older seq=1 silently ignored without changing state (multi-signer chain reconnect)
       snprintf(keys_j, sizeof keys_j, "[{\"pub\":\"%s\",\"kind\":\"mobile\",\"label\":\"Phone 2\"}]", p3);
       mint_trust(tl, sizeof tl, sk3, kid3, 1, T + 8, keys_j, NULL);
-      CHECK(bridge_trust_apply(tl, strlen(tl), T + 8) != NULL, "rollback to seq=1 refused");
+      CHECK(bridge_trust_apply(tl, strlen(tl), T + 8) == NULL && bridge_grant_seq() == 2, "older seq=1 ignored without rollback");
+
+      // Same seq=2 with DIFFERENT payload refused (B4)
+      snprintf(keys_j, sizeof keys_j, "[{\"pub\":\"%s\",\"kind\":\"mobile\",\"label\":\"Phone 2 altered\"}]", p3);
+      mint_trust(tl, sizeof tl, sk3, kid3, 2, T + 8, keys_j, NULL);
+      CHECK(bridge_trust_apply(tl, strlen(tl), T + 8) != NULL, "same seq with different payload refused");
+
+      // Huge seq jump refused (B3)
+      mint_trust(tl, sizeof tl, sk3, kid3, 2 + TRUST_MAX_SEQ_JUMP + 1, T + 8, keys_j, NULL);
+      CHECK(bridge_trust_apply(tl, strlen(tl), T + 8) != NULL, "excessive seq jump refused");
+
+      // Re-pairing a revoked key refused (C1)
+      CHECK(bridge_grant_trust(pub2, "web", "Revoked") != NULL, "re-pairing revoked key refused");
 
       // 7. Live grant eviction on revocation of a vouched key
       // Give Desktop 4 a cert from Phone 2, make it live (evict other live grants by advancing time)
@@ -345,6 +357,18 @@ int main(void) {
       snprintf(rev_j, sizeof rev_j, "[\"%s\"]", kid3);
       mint_trust(tl, sizeof tl, sk3, kid3, 4, T + 1002, keys_j, rev_j);
       CHECK(bridge_trust_apply(tl, strlen(tl), T + 1002) != NULL, "revoking last mobile key refused");
+
+      // A4: local mode change within the same second is preserved when trust_list applies
+      { char *m_log[] = { "trust", "mode", "log" }; cmd_trust(3, m_log); }
+      // Simulate daemon having cached log at T+1005, then CLI switches to enforce at T+1005
+      bridge_grant_live(T + 1005);
+      { char *m_enf[] = { "trust", "mode", "enforce" }; cmd_trust(3, m_enf); }
+      snprintf(keys_j, sizeof keys_j, "[{\"pub\":\"%s\",\"kind\":\"mobile\",\"label\":\"Phone 2\"}]", p3);
+      mint_trust(tl, sizeof tl, sk3, kid3, 4, T + 1005, keys_j, rev_j);
+      // Wait: rev_j above had kid3, restore empty rev
+      mint_trust(tl, sizeof tl, sk3, kid3, 4, T + 1005, keys_j, NULL);
+      CHECK(bridge_trust_apply(tl, strlen(tl), T + 1005) == NULL && bridge_grant_mode() == GRANT_ENFORCE,
+            "same-second local mode enforce survives trust_list apply");
     }
 
     printf("%s\n", fails ? "FAILED" : "all ok");

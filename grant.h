@@ -5,8 +5,10 @@
 // secret, so nothing it sends proves the user asked. A grant does: a short
 // lived statement signed (Ed25519, RFC 8032) by a key whose private half
 // lives on the user's own device (phone, browser, desktop, CLI) and whose
-// public half is in trusted-keys.json here. That file is written only by a
-// local actor (`trust add`, IT via /etc), never by the wire.
+// public half is in trusted-keys.json here. Initial trust is established only by a local
+// actor (`trust pair`/`trust add`, IT via /etc), never by the wire. Once a
+// mobile key is trusted, phone-signed `trust_list` frames may update keys and
+// revocations with monotonic `seq` anti-rollback (never on /etc or when off).
 //
 // Wire: ← {"type":"grant","grant":"<token>"}, sent once per grant (again
 // after a reconnect is harmless). token = b64url(payload) "." b64url(sig64),
@@ -51,6 +53,7 @@
 #define CERT_MAX_TTL_S     (90 * 24 * 3600)
 #define GRANT_MAX_REVOKED  64
 #define TRUST_MAX_TOKEN    16384
+#define TRUST_MAX_SEQ_JUMP 1000
 
 typedef enum { GRANT_OFF = 0, GRANT_LOG, GRANT_ENFORCE } grant_mode_t;
 
