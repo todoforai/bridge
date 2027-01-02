@@ -149,6 +149,13 @@ int main(void) {
     run_step(e, s, "seq 1 10 | tail -2; echo done", 0);
     CHECK(strcmp(g_out, "9\r\n10\r\ndone\r\n") == 0, "`;` chain runs tail in-shell");
 
+    // Output in the 10-20 kB lazy slack zone (~13.9 kB, never hits OB_TAIL_CAP)
+    // must still be trimmed at flush and report truncation when N exceeds it.
+    run_step(e, s, "seq 1 3000 | tail -2900", 0);
+    CHECK(s->ob.truncated == 1 && strncmp(g_out, "[tail -2900: only the last", 26) == 0,
+          "slack-zone overflow → truncated + notice");
+    CHECK(strstr(g_out, "\n3000\n") != NULL, "slack-zone overflow → end intact");
+
     // More lines asked than the 10k tail holds → flagged, not silent.
     run_step(e, s, "seq 1 20000 | tail -5000", 0);
     CHECK(s->ob.truncated == 1 && strncmp(g_out, "[tail -5000: only the last", 26) == 0, "overflowing N → truncated + notice");
@@ -200,6 +207,53 @@ int main(void) {
         struct pollfd pfd = { .fd = bridge_pty_pollfd(&s->pty), .events = POLLIN };
         poll(&pfd, 1, 20);
         service_sessions(e);
+    }
+
+    // Direct unit tests for lazy tail compaction (ob_tail_push_raw + ob_tail_flush).
+    {
+        out_policy_t ob;
+        ob_resolve(&ob, "safe", 4);
+        // 1) Exact cap without overflow -> tail_wrapped stays 0.
+        uint8_t blk[OB_STREAM_LAST];
+        for (size_t i = 0; i < sizeof blk; i++) blk[i] = (uint8_t)('a' + (i % 26));
+        ob_tail_push_raw(&ob, blk, OB_STREAM_LAST);
+        ob_tail_flush(&ob);
+        CHECK(ob.tail_len == OB_STREAM_LAST && ob.tail_wrapped == 0 && memcmp(ob.tail, blk, OB_STREAM_LAST) == 0,
+              "tail_push_raw: exact cap, no wrap");
+
+        // 2) Between cap and OB_TAIL_CAP (slack only, no mid-stream compaction):
+        //    ob_tail_flush trims to last_limit and sets tail_wrapped.
+        ob_resolve(&ob, "safe", 4);
+        size_t total = OB_STREAM_LAST + 3500;
+        uint8_t *big = malloc(total);
+        assert(big != NULL);
+        for (size_t i = 0; i < total; i++) big[i] = (uint8_t)('A' + (i % 26));
+        for (size_t off = 0; off < total; off += 7) {
+            size_t chunk = total - off < 7 ? total - off : 7;
+            ob_tail_push_raw(&ob, big + off, chunk);
+        }
+        CHECK(ob.tail_len == total && ob.tail_wrapped == 0, "tail_push_raw: slack held without shifting");
+        ob_tail_flush(&ob);
+        CHECK(ob.tail_len == OB_STREAM_LAST && ob.tail_wrapped == 1 &&
+              memcmp(ob.tail, big + (total - OB_STREAM_LAST), OB_STREAM_LAST) == 0,
+              "tail_flush: trims slack to exact last_limit bytes");
+        free(big);
+
+        // 3) Multiple compactions past OB_TAIL_CAP -> exact last OB_STREAM_LAST bytes.
+        ob_resolve(&ob, "safe", 4);
+        size_t huge_n = OB_TAIL_CAP * 3 + 1234;
+        uint8_t *huge = malloc(huge_n);
+        assert(huge != NULL);
+        for (size_t i = 0; i < huge_n; i++) huge[i] = (uint8_t)((i * 31 + 7) & 0xff);
+        for (size_t off = 0; off < huge_n; off += 13) {
+            size_t chunk = huge_n - off < 13 ? huge_n - off : 13;
+            ob_tail_push_raw(&ob, huge + off, chunk);
+        }
+        ob_tail_flush(&ob);
+        CHECK(ob.tail_len == OB_STREAM_LAST && ob.tail_wrapped == 1 &&
+              memcmp(ob.tail, huge + (huge_n - OB_STREAM_LAST), OB_STREAM_LAST) == 0,
+              "tail_push_raw: multi-wrap matches exact last_limit bytes");
+        free(huge);
     }
 
     bridge_pty_close(&s->pty);

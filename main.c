@@ -207,9 +207,10 @@ static char *bridge_expand_tilde(const char *p) {
 // streams forever. Past it the head closes and the collapsed tail takes over.
 #define OB_HEAD_FREE_CAP OB_RUN_CAP
 #define OB_LINE_LEN     2000               // bash output per-line limit
-// Tail buffer: holds the rolling last OB_STREAM_LAST bytes plus one full PTY
-// read of slack so a single append never overflows before we trim.
-#define OB_TAIL_CAP     (OB_STREAM_LAST + BUF_SIZE)
+// Tail buffer: 2x OB_STREAM_LAST so ob_tail_push_raw appends without shifting
+// until the buffer fills, then compacts once back to last_limit (amortized O(1)
+// per byte instead of shifting ~10 kB on every line).
+#define OB_TAIL_CAP     (OB_STREAM_LAST * 2)
 // Current (unterminated) tail line, collapsed. Longer lines lose their overflow.
 #define OB_TCUR_CAP     4096
 
@@ -253,8 +254,9 @@ typedef struct {
     size_t line_charged; // high-water mark of line_len already counted as effective
     size_t line_dropped; // bytes dropped on the current (over-long) line
     cr_tok_t head_tok;   // escape tokenizer for the head stream
-    // Rolling tail of the last `last_limit` EFFECTIVE bytes: completed lines are
-    // stored collapsed (see cr_tok_t); the current line builds in tcur.
+    // Rolling tail of the last `last_limit` EFFECTIVE bytes (holds up to 2x
+    // until ob_tail_flush trims the slack): completed lines are stored
+    // collapsed (see cr_tok_t); the current line builds in tcur.
     uint8_t tail[OB_TAIL_CAP];
     size_t  tail_len;
     uint8_t tcur[OB_TCUR_CAP];
@@ -2250,17 +2252,24 @@ static void ob_reset(out_policy_t *ob) {
     memset(&ob->tail_tok, 0, sizeof ob->tail_tok);
 }
 
-// Append raw bytes to the rolling tail, keeping only the last `last_limit` bytes.
+// Append raw bytes to the rolling tail, keeping at least the last `last_limit`
+// bytes. Compaction is deferred until the 2x buffer fills; ob_tail_flush trims
+// any slack down to `last_limit` before reading.
 static void ob_tail_push_raw(out_policy_t *ob, const uint8_t *d, size_t n) {
     size_t cap = ob->last_limit;
     if (cap == 0) return;
     if (cap > OB_TAIL_CAP) cap = OB_TAIL_CAP;  // defensive; last_limit ≤ OB_STREAM_LAST today
-    if (n >= cap) { memcpy(ob->tail, d + (n - cap), cap); ob->tail_len = cap; ob->tail_wrapped = 1; return; }
-    if (ob->tail_len + n > cap) {
+    if (n >= cap) {
+        if (n > cap || ob->tail_len > 0) ob->tail_wrapped = 1;
+        memcpy(ob->tail, d + (n - cap), cap);
+        ob->tail_len = cap;
+        return;
+    }
+    if (ob->tail_len + n > OB_TAIL_CAP) {
         ob->tail_wrapped = 1;
-        size_t drop = ob->tail_len + n - cap;
-        memmove(ob->tail, ob->tail + drop, ob->tail_len - drop);
-        ob->tail_len -= drop;
+        size_t keep = cap - n;
+        memmove(ob->tail, ob->tail + (ob->tail_len - keep), keep);
+        ob->tail_len = keep;
     }
     memcpy(ob->tail + ob->tail_len, d, n);
     ob->tail_len += n;
@@ -2299,11 +2308,18 @@ static size_t ob_tail_push(out_policy_t *ob, const uint8_t *d, size_t n) {
     return effective;
 }
 
-// Flush the unterminated tail line (end of step / before a pause).
+// Flush the unterminated tail line and trim any uncompacted slack down to
+// `last_limit` bytes (end of step / before a pause).
 static void ob_tail_flush(out_policy_t *ob) {
-    if (ob->tcur_len == 0) return;
-    ob_tail_push_raw(ob, ob->tcur, ob->tcur_len);
-    ob->tcur_len = 0; ob->tcur_col = 0; ob->tcur_charged = 0;
+    if (ob->tcur_len > 0) {
+        ob_tail_push_raw(ob, ob->tcur, ob->tcur_len);
+        ob->tcur_len = 0; ob->tcur_col = 0; ob->tcur_charged = 0;
+    }
+    if (ob->tail_len > ob->last_limit) {
+        ob->tail_wrapped = 1;
+        memmove(ob->tail, ob->tail + (ob->tail_len - ob->last_limit), ob->last_limit);
+        ob->tail_len = ob->last_limit;
+    }
 }
 
 // Write " ...[+N chars]" for the bytes dropped on the current line (if any)
@@ -2434,8 +2450,7 @@ static void ob_feed(edge_t *e, session_t *s, const uint8_t *d, size_t n) {
     }
     // Stream raw bytes while the EFFECTIVE head is under the limit and the
     // free bytes under OB_HEAD_FREE_CAP. The limit is checked per PTY read
-    // (not per byte), so the head may overshoot by one read — same slack the
-    // tail buffer has.
+    // (not per byte), so the head may overshoot by one read.
     while (rem > 0 && ob->head_len < ob->head_limit && ob->head_raw - ob->head_len < OB_HEAD_FREE_CAP) {
         // Feed at most `room` raw bytes: effective ≤ raw, so this cannot
         // overshoot the limit by more than one chunk's worth of redraws.
