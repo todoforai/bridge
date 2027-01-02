@@ -104,6 +104,56 @@ int main(void) {
     sleep(3);
     feed(e, BLOCK_F); CHECK(last_has("GRANT_REQUIRED"), "refused again once the grant expired");
 
+    printf("trust_list through gate\n");
+    {
+      uint8_t s2[32], sk2[64], pub2[32], h2[64];
+      memset(s2, 55, 32); crypto_ed25519_key_pair(sk2, pub2, s2);
+      crypto_sha512(h2, pub2, 32);
+      char p1[64], p2[64], kid1[24], kid2[24];
+      b64url(pub, 32, p1, sizeof p1); b64url(pub2, 32, p2, sizeof p2);
+      snprintf(kid1, sizeof kid1, "key_%02x%02x%02x%02x%02x%02x", h[0], h[1], h[2], h[3], h[4], h[5]);
+      snprintf(kid2, sizeof kid2, "key_%02x%02x%02x%02x%02x%02x", h2[0], h2[1], h2[2], h2[3], h2[4], h2[5]);
+
+      // Invalid trust_list answered TRUST_INVALID even without a live grant
+      feed(e, "{\"type\":\"trust_list\",\"trustList\":\"bogus.bogus\"}");
+      CHECK(last_has("TRUST_INVALID"), "bad trust_list answered TRUST_INVALID");
+
+      // Valid trust_list signed by Phone 1 adds Phone 2 (without any live grant!)
+      char tp[1024], ta[1500], tb[128], tf[2000];
+      long long tnow = (long long)time(NULL);
+      int tn = snprintf(tp, sizeof tp,
+          "{\"v\":1,\"typ\":\"trust\",\"kid\":\"%s\",\"seq\":1,\"iat\":%lld,"
+          "\"keys\":[{\"pub\":\"%s\",\"kind\":\"mobile\",\"label\":\"p1\"},"
+          "{\"pub\":\"%s\",\"kind\":\"mobile\",\"label\":\"p2\"}]}",
+          kid1, tnow, p1, p2);
+      crypto_ed25519_sign(sig, sk, (const uint8_t *)tp, (size_t)tn);
+      b64url((const uint8_t *)tp, (size_t)tn, ta, sizeof ta); b64url(sig, 64, tb, sizeof tb);
+      snprintf(tf, sizeof tf, "{\"type\":\"trust_list\",\"trustList\":\"%s.%s\"}", ta, tb);
+      feed(e, tf); CHECK(g_last[0] == '\0', "valid trust_list accepted silently in enforce without live grant");
+
+      // Now Phone 2 can grant and open the gate
+      n = snprintf(payload, sizeof payload,
+          "{\"v\":1,\"jti\":\"grt_p2\",\"kid\":\"%s\",\"devices\":[\"dev_me\"],\"iat\":%lld,\"exp\":%lld}",
+          kid2, tnow, tnow + 60);
+      crypto_ed25519_sign(sig, sk2, (const uint8_t *)payload, (size_t)n);
+      b64url((const uint8_t *)payload, (size_t)n, a, sizeof a); b64url(sig, 64, b, sizeof b);
+      snprintf(frame, sizeof frame, "{\"type\":\"grant\",\"grant\":\"%s.%s\"}", a, b);
+      feed(e, frame); CHECK(g_last[0] == '\0', "grant from trust_list-added phone accepted");
+      feed(e, BLOCK_F); CHECK(last_has("MISSING_CMD"), "run passes gate with new phone grant");
+
+      // Phone 1 revokes Phone 2 via seq=2 → gate immediately re-closes!
+      tn = snprintf(tp, sizeof tp,
+          "{\"v\":1,\"typ\":\"trust\",\"kid\":\"%s\",\"seq\":2,\"iat\":%lld,"
+          "\"keys\":[{\"pub\":\"%s\",\"kind\":\"mobile\",\"label\":\"p1\"}],"
+          "\"revoked\":[\"%s\"]}",
+          kid1, tnow, p1, kid2);
+      crypto_ed25519_sign(sig, sk, (const uint8_t *)tp, (size_t)tn);
+      b64url((const uint8_t *)tp, (size_t)tn, ta, sizeof ta); b64url(sig, 64, tb, sizeof tb);
+      snprintf(tf, sizeof tf, "{\"type\":\"trust_list\",\"trustList\":\"%s.%s\"}", ta, tb);
+      feed(e, tf); CHECK(g_last[0] == '\0', "revoking trust_list seq=2 accepted");
+      feed(e, BLOCK_F); CHECK(last_has("GRANT_REQUIRED"), "gate closes immediately when key revoked");
+    }
+
     printf("log\n");
     { char *a2[] = { "trust", "mode", "log" }; cmd_trust(3, a2); }
     sleep(1);

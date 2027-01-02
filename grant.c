@@ -29,12 +29,15 @@ typedef struct {
     uint8_t pub[32];
 } gkey_t;
 
-typedef struct { char jti[64]; char kid[24]; int64_t exp; } live_t;
+typedef struct { char jti[64]; char kid[24]; char signer_kid[24]; int64_t exp; } live_t;
 
 static struct {
     grant_mode_t mode;
     int      n;
     gkey_t   keys[GRANT_MAX_KEYS];
+    int64_t  seq;                     // monotonic version of last applied signed trust list
+    int      rn;
+    char     revoked[GRANT_MAX_REVOKED][24];
     char     path[1024];
     char     err[160];
     int64_t  loaded_s;                // when the file was last read
@@ -44,12 +47,13 @@ static struct {
 grant_mode_t bridge_grant_mode(void) { return G.mode; }
 const char  *bridge_grant_err(void)  { return G.err; }
 const char  *bridge_grant_path(void) { return G.path; }
+int64_t      bridge_grant_seq(void)  { return G.seq; }
 
 // ── encoding ───────────────────────────────────────────────────────────────
 
 // base64url or standard, padded or not → bytes. 0 on bad input or overflow.
 static size_t b64any_decode(const char *in, size_t n, uint8_t *out, size_t cap) {
-    char tmp[GRANT_MAX_TOKEN];
+    static char tmp[TRUST_MAX_TOKEN];
     if (n == 0 || n > sizeof tmp) return 0;
     for (size_t i = 0; i < n; i++) tmp[i] = in[i] == '-' ? '+' : in[i] == '_' ? '/' : in[i];
     return b64_decode(tmp, n, out, cap);
@@ -101,11 +105,55 @@ static const gkey_t *find_key(const char *kid) {
     return NULL;
 }
 
+static int is_revoked_in(const char list[][24], int n, const char *kid) {
+    for (int i = 0; i < n; i++) if (strcmp(list[i], kid) == 0) return 1;
+    return 0;
+}
+
+static int is_revoked(const char *kid) {
+    return is_revoked_in(G.revoked, G.rn, kid);
+}
+
+static int valid_kid(const char *s, size_t n) {
+    if (n != 16 || memcmp(s, "key_", 4) != 0) return 0;
+    for (size_t i = 4; i < 16; i++) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
+    }
+    return 1;
+}
+
+static int valid_label(const char *s, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20 || c == 0x7f) return 0;
+    }
+    return 1;
+}
+
+static void evict_live(void) {
+    for (int i = 0; i < GRANT_MAX_LIVE; i++) {
+        if (!G.live[i].exp) continue;
+        if (!find_key(G.live[i].kid) || is_revoked(G.live[i].kid) ||
+            (G.live[i].signer_kid[0] && is_revoked(G.live[i].signer_kid)))
+            G.live[i].exp = 0;
+    }
+}
+
 // ── trusted-keys.json ──────────────────────────────────────────────────────
 
 static void set_broken(const char *why) {
-    G.mode = GRANT_ENFORCE; G.n = 0;
+    G.mode = GRANT_ENFORCE; G.n = 0; G.seq = 0; G.rn = 0;
     snprintf(G.err, sizeof G.err, "%s", why);
+}
+
+static int json_has_field(const char *buf, size_t len, const char *name,
+                          const char **val, size_t *val_len, json_type_t *vtype) {
+    size_t pos = 0, nl = strlen(name);
+    const char *k; size_t kl;
+    while (json_obj_iter(buf, len, &pos, &k, &kl, val, val_len, vtype) == 1)
+        if (kl == nl && memcmp(k, name, nl) == 0) return 1;
+    return 0;
 }
 
 static int valid_kind(const char *k) {
@@ -137,7 +185,27 @@ static void parse(const char *buf, size_t len) {
         key_ident(k->pub, k->kid);
         G.n++;
     }
-    if (r < 0) set_broken("malformed \"keys\" array");
+    if (r < 0) { set_broken("malformed \"keys\" array"); return; }
+
+    long long seq = 0;
+    int sr = json_get_i64(buf, len, "seq", &seq);
+    if (sr < 0 || (sr == 1 && seq < 0)) { set_broken("bad \"seq\""); return; }
+    G.seq = sr == 1 ? (int64_t)seq : 0;
+
+    const char *rv = NULL; size_t rvl = 0; json_type_t rvt;
+    if (json_has_field(buf, len, "revoked", &rv, &rvl, &rvt)) {
+        if (rvt != JT_ARR) { set_broken("\"revoked\" must be an array"); return; }
+        size_t rpos = 0; const char *ev; size_t evl; json_type_t evt; int rr;
+        while ((rr = json_arr_iter(rv, rvl, &rpos, &ev, &evl, &evt)) == 1) {
+            if (evt != JT_STR || G.rn >= GRANT_MAX_REVOKED || !valid_kid(ev, evl)) {
+                set_broken("bad or too many \"revoked\" entries"); return;
+            }
+            memcpy(G.revoked[G.rn], ev, evl);
+            G.revoked[G.rn][evl] = '\0';
+            G.rn++;
+        }
+        if (rr < 0) { set_broken("malformed \"revoked\" array"); return; }
+    }
 }
 
 // bytes read, -2 if absent, -1 on any other failure.
@@ -164,7 +232,7 @@ void bridge_grant_load(void) {
     cand[0] = "/etc/todoforai/" FILE_NAME;
 #endif
     if (user_path(user, sizeof user) == 0) cand[1] = user;
-    G.mode = GRANT_OFF; G.n = 0; G.path[0] = '\0'; G.err[0] = '\0';
+    G.mode = GRANT_OFF; G.n = 0; G.seq = 0; G.rn = 0; G.path[0] = '\0'; G.err[0] = '\0';
     for (int i = 0; i < 2; i++) {
         if (!cand[i]) continue;
         int n = read_file(cand[i], buf, sizeof buf);
@@ -174,9 +242,8 @@ void bridge_grant_load(void) {
         else       parse(buf, (size_t)n);
         break;
     }
-    // A grant outlives neither its key nor the gate being switched off.
-    for (int i = 0; i < GRANT_MAX_LIVE; i++)
-        if (G.live[i].exp && !find_key(G.live[i].kid)) G.live[i].exp = 0;
+    // A grant outlives neither its key, revocation, nor the gate being switched off.
+    evict_live();
 }
 
 // Pick up `trust add|remove|mode`, a deleted file or a new /etc one without a
@@ -202,7 +269,7 @@ static void reload(int64_t now_s) {
 int bridge_grant_gated(const char *t, size_t n) {
     #define T(s)  (n == sizeof(s) - 1 && memcmp(t, s, n) == 0)
     #define P(s)  (n >= sizeof(s) - 1 && memcmp(t, s, sizeof(s) - 1) == 0)
-    return !(T("ping") || T("grant") || T("detach") || T("task_kill") || T("task_list") ||
+    return !(T("ping") || T("grant") || T("trust_list") || T("detach") || T("task_kill") || T("task_list") ||
              T("cdp_local_result") || P("shell:") || T("subagent_token"));
     #undef T
     #undef P
@@ -241,6 +308,7 @@ static const char *vouched(const char *grant, size_t gl, const char *kid, int64_
     if (!json_get_str_decoded(p, pl, "kid", by, sizeof by, &x)) return "grant carries a malformed cert";
     *phone = find_key(by);
     if (!*phone || strcmp((*phone)->kind, "mobile")) return "cert is not from a phone this machine trusts";
+    if (is_revoked(by)) return "cert phone key is revoked";
     if (crypto_ed25519_check(sig, (*phone)->pub, payload, pl) != 0) return "cert signature does not verify";
 
     if (json_get_i64(p, pl, "v", &v) != 1 || v != 1 ||
@@ -272,6 +340,8 @@ const char *bridge_grant_accept(const char *tok, size_t tok_len, const char *dev
     if (!json_get_str_decoded(p, pl, "jti", jti, sizeof jti, &x) || x == 0) return "grant without jti";
     if (json_get_i64(p, pl, "iat", &iat) != 1 || json_get_i64(p, pl, "exp", &exp) != 1) return "grant without iat/exp";
 
+    if (is_revoked(kid)) return "grant key is revoked";
+
     // Signature first: nothing below is believed until the key vouches for it.
     // `k`: the entry of the key file this rests on, the signer's own or its phone's.
     const gkey_t *k = find_key(kid);
@@ -293,7 +363,8 @@ const char *bridge_grant_accept(const char *tok, size_t tok_len, const char *dev
         if (l->exp < slot->exp) slot = l;                                // free, else soonest to expire
     }
     snprintf(slot->jti, sizeof slot->jti, "%s", jti);
-    snprintf(slot->kid, sizeof slot->kid, "%s", k->kid);    // gone with that entry
+    snprintf(slot->kid, sizeof slot->kid, "%s", k->kid);         // gone with that entry
+    snprintf(slot->signer_kid, sizeof slot->signer_kid, "%s", kid); // gone if signer revoked
     slot->exp = (int64_t)(exp < until ? exp : until);
     return NULL;
 }
@@ -306,46 +377,194 @@ int bridge_grant_live(int64_t now_s) {
 
 // ── CLI ────────────────────────────────────────────────────────────────────
 
-static int save(void) {
-    char path[1024], tmp[1040], dir[1000];
-    if (bridge_config_dir(dir, sizeof dir) != 0 || user_path(path, sizeof path) != 0) return -1;
+static int ensure_dir(const char *dir) {
 #ifdef _WIN32
     CreateDirectoryA(dir, NULL);
-    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    return 0;
+#else
+    char p[1000];
+    size_t n = strlen(dir);
+    if (n == 0 || n >= sizeof p) return -1;
+    memcpy(p, dir, n + 1);
+    for (size_t i = 1; i < n; i++) {
+        if (p[i] == '/') {
+            p[i] = '\0';
+            if (mkdir(p, 0700) != 0 && errno != EEXIST) return -1;
+            p[i] = '/';
+        }
+    }
+    return (mkdir(p, 0700) == 0 || errno == EEXIST) ? 0 : -1;
+#endif
+}
+
+static int save(void) {
+    char path[1024], tmp[1056], dir[1000];
+    if (bridge_config_dir(dir, sizeof dir) != 0 || user_path(path, sizeof path) != 0) return -1;
+    if (ensure_dir(dir) != 0) return -1;
+#ifdef _WIN32
+    snprintf(tmp, sizeof tmp, "%s.tmp.%lu", path, (unsigned long)GetCurrentProcessId());
     FILE *f = fopen(tmp, "wb");
 #else
-    if (mkdir(dir, 0700) != 0 && errno != EEXIST) return -1;
-    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    snprintf(tmp, sizeof tmp, "%s.tmp.%ld", path, (long)getpid());
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     FILE *f = fd >= 0 ? fdopen(fd, "w") : NULL;
 #endif
     if (!f) return -1;
-    fprintf(f, "{\n  \"mode\": \"%s\",\n  \"keys\": [", G.mode == GRANT_ENFORCE ? "enforce" : "log");
+    fprintf(f, "{\n  \"mode\": \"%s\",\n", G.mode == GRANT_ENFORCE ? "enforce" : "log");
+    if (G.seq > 0) fprintf(f, "  \"seq\": %lld,\n", (long long)G.seq);
+    fputs("  \"keys\": [", f);
     for (int i = 0; i < G.n; i++) {
         char pub[48], lab[400]; size_t u = 0;
         b64url_encode(G.keys[i].pub, 32, pub, sizeof pub);
-        if (json_emit_str(lab, sizeof lab, &u, G.keys[i].label, -1) < 0) { fclose(f); return -1; }
+        if (json_emit_str(lab, sizeof lab, &u, G.keys[i].label, -1) < 0) { fclose(f); remove(tmp); return -1; }
         fprintf(f, "%s\n    {\"kind\": \"%s\", \"label\": %.*s, \"pub\": \"%s\"}",
                 i ? "," : "", G.keys[i].kind, (int)u, lab, pub);
     }
-    fputs(G.n ? "\n  ]\n}\n" : "]\n}\n", f);
-    if (fclose(f) != 0) return -1;
+    fputs(G.n ? "\n  ]" : "]", f);
+    if (G.rn > 0) {
+        fputs(",\n  \"revoked\": [", f);
+        for (int i = 0; i < G.rn; i++)
+            fprintf(f, "%s\"%s\"", i ? ", " : "", G.revoked[i]);
+        fputs("]", f);
+    }
+    fputs("\n}\n", f);
+    if (fclose(f) != 0) { remove(tmp); return -1; }
 #ifdef _WIN32
-    if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) return -1;
+    if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) { remove(tmp); return -1; }
 #else
-    if (rename(tmp, path) != 0) return -1;
+    if (rename(tmp, path) != 0) { remove(tmp); return -1; }
 #endif
     snprintf(G.path, sizeof G.path, "%s", path);
     return 0;
 }
 
+const char *bridge_trust_apply(const char *tok, size_t tok_len, int64_t now_s) {
+    reload(now_s);
+    if (G.mode == GRANT_OFF) return "no trusted keys: pair a phone locally first";
+    if (G.err[0]) return "key file is unusable";
+    if (G.path[0] && !strncmp(G.path, "/etc/", 5)) return "keys are managed in /etc";
+    if (tok_len == 0 || tok_len > TRUST_MAX_TOKEN) return "trust list missing or too long";
+
+    static uint8_t payload[TRUST_MAX_TOKEN];
+    uint8_t sig[65];
+    size_t pl = 0;
+    const char *why = unpack(tok, tok_len, payload, sizeof payload, &pl, sig);
+    if (why) return why;
+
+    const char *p = (const char *)payload;
+    char typ[16], kid[24]; size_t x = 0;
+    long long v = 0, seq = 0, iat = 0;
+    if (json_get_i64(p, pl, "v", &v) != 1 || v != 1) return "unsupported trust list version";
+    if (!json_get_str_decoded(p, pl, "typ", typ, sizeof typ, &x) || strcmp(typ, "trust") != 0)
+        return "not a trust list token";
+    if (!json_get_str_decoded(p, pl, "kid", kid, sizeof kid, &x) || !valid_kid(kid, x))
+        return "trust list without valid kid";
+    if (json_get_i64(p, pl, "seq", &seq) != 1 || seq < 1) return "trust list without valid seq";
+    if (json_get_i64(p, pl, "iat", &iat) != 1 || iat < 0 || iat > now_s + GRANT_SKEW_S)
+        return "trust list without valid iat";
+
+    // Signature first: must be signed by a non-revoked mobile key already trusted here.
+    const gkey_t *signer = find_key(kid);
+    if (!signer || strcmp(signer->kind, "mobile") != 0) return "trust list not signed by a trusted phone";
+    if (is_revoked(kid)) return "trust list signer is revoked";
+    if (crypto_ed25519_check(sig, signer->pub, payload, pl) != 0) return "trust list signature does not verify";
+
+    // Anti-rollback: same seq is an idempotent no-op (reconnect), older seq is refused.
+    if ((int64_t)seq == G.seq) return NULL;
+    if ((int64_t)seq < G.seq) return "trust list is older than current";
+
+    const char *arr = NULL; size_t al = 0;
+    if (!json_get_arr(p, pl, "keys", &arr, &al)) return "trust list missing keys";
+    gkey_t new_keys[GRANT_MAX_KEYS];
+    int new_n = 0;
+    size_t pos = 0; const char *ev; size_t evl; json_type_t evt; int r;
+    while ((r = json_arr_iter(arr, al, &pos, &ev, &evl, &evt)) == 1) {
+        if (evt != JT_OBJ || new_n >= GRANT_MAX_KEYS) return "trust list has bad or too many keys";
+        gkey_t *k = &new_keys[new_n];
+        char pub_s[64]; size_t pub_l = 0, xl = 0;
+        memset(k, 0, sizeof *k);
+        if (!json_get_str_decoded(ev, evl, "pub", pub_s, sizeof pub_s, &pub_l) ||
+            b64any_decode(pub_s, pub_l, k->pub, 32) != 32) return "trust list key has bad pub";
+        if (!json_get_str_decoded(ev, evl, "kind", k->kind, sizeof k->kind, &xl) || !valid_kind(k->kind))
+            return "trust list key has bad kind";
+        if (json_get_str_decoded(ev, evl, "label", k->label, sizeof k->label, &xl)) {
+            if (!valid_label(k->label, xl)) return "trust list key has bad label";
+        } else {
+            k->label[0] = '\0';
+        }
+        key_ident(k->pub, k->kid);
+        for (int j = 0; j < new_n; j++)
+            if (strcmp(new_keys[j].kid, k->kid) == 0) return "trust list has duplicate key";
+        new_n++;
+    }
+    if (r < 0 || new_n == 0) return "trust list has empty or malformed keys";
+
+    char new_revoked[GRANT_MAX_REVOKED][24];
+    int new_rn = 0;
+    const char *rv = NULL; size_t rvl = 0; json_type_t rvt;
+    if (json_has_field(p, pl, "revoked", &rv, &rvl, &rvt)) {
+        if (rvt != JT_ARR) return "trust list revoked must be an array";
+        size_t rpos = 0; const char *re; size_t rel; json_type_t ret; int rr;
+        while ((rr = json_arr_iter(rv, rvl, &rpos, &re, &rel, &ret)) == 1) {
+            if (ret != JT_STR || !valid_kid(re, rel)) return "trust list has bad revoked kid";
+            char rk[24];
+            memcpy(rk, re, rel); rk[rel] = '\0';
+            if (is_revoked_in(new_revoked, new_rn, rk)) continue;
+            if (new_rn >= GRANT_MAX_REVOKED) return "trust list has too many revoked kids";
+            memcpy(new_revoked[new_rn++], rk, rel + 1);
+        }
+        if (rr < 0) return "trust list has malformed revoked array";
+    }
+
+    // Require at least one unrevoked mobile key so a bad list cannot lock out future syncs.
+    int active_mobile = 0;
+    for (int i = 0; i < new_n; i++) {
+        if (strcmp(new_keys[i].kind, "mobile") == 0 && !is_revoked_in(new_revoked, new_rn, new_keys[i].kid))
+            active_mobile++;
+    }
+    if (active_mobile == 0) return "trust list must keep at least one active mobile key";
+
+    // Swap, persist atomically, rollback on disk failure.
+    gkey_t old_keys[GRANT_MAX_KEYS];
+    int old_n = G.n;
+    char old_revoked[GRANT_MAX_REVOKED][24];
+    int old_rn = G.rn;
+    int64_t old_seq = G.seq;
+    memcpy(old_keys, G.keys, sizeof old_keys);
+    memcpy(old_revoked, G.revoked, sizeof old_revoked);
+
+    memcpy(G.keys, new_keys, (size_t)new_n * sizeof(gkey_t));
+    G.n = new_n;
+    memcpy(G.revoked, new_revoked, (size_t)new_rn * sizeof(new_revoked[0]));
+    G.rn = new_rn;
+    G.seq = (int64_t)seq;
+
+    if (save() != 0) {
+        memcpy(G.keys, old_keys, sizeof old_keys);
+        G.n = old_n;
+        memcpy(G.revoked, old_revoked, sizeof old_revoked);
+        G.rn = old_rn;
+        G.seq = old_seq;
+        return "cannot write " FILE_NAME;
+    }
+    G.loaded_s = now_s;
+    evict_live();
+    return NULL;
+}
+
 static void list(void) {
     if (G.mode == GRANT_OFF) { printf("no trusted keys: the backend needs no grant on this machine\n"); return; }
-    printf("%s (mode: %s)\n", G.path, G.mode == GRANT_ENFORCE ? "enforce" : "log");
+    if (G.seq > 0) printf("%s (mode: %s, seq: %lld)\n", G.path, G.mode == GRANT_ENFORCE ? "enforce" : "log", (long long)G.seq);
+    else           printf("%s (mode: %s)\n", G.path, G.mode == GRANT_ENFORCE ? "enforce" : "log");
     for (int i = 0; i < G.n; i++) {
         char kid[24];
         key_ident(G.keys[i].pub, kid);
         printf("  %s  %-7s  %s\n", kid, G.keys[i].kind, G.keys[i].label);
+    }
+    if (G.rn > 0) {
+        printf("revoked (%d):", G.rn);
+        for (int i = 0; i < G.rn; i++) printf(" %s", G.revoked[i]);
+        putchar('\n');
     }
 }
 

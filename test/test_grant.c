@@ -63,6 +63,20 @@ static void mint_with(char *tok, size_t cap, const uint8_t sk[64], const char *k
     b64url((const uint8_t *)payload, (size_t)n, a, sizeof a); b64url(sig, 64, b, sizeof b);
     snprintf(tok, cap, "%s.%s", a, b);
 }
+static void mint_trust(char *tok, size_t cap, const uint8_t sk[64], const char *kid,
+                       long long seq, long long iat, const char *keys_json, const char *revoked_json) {
+    char payload[4096], a[6000], b[128]; uint8_t sig[64];
+    int n = revoked_json
+        ? snprintf(payload, sizeof payload,
+                   "{\"v\":1,\"typ\":\"trust\",\"kid\":\"%s\",\"seq\":%lld,\"iat\":%lld,\"keys\":%s,\"revoked\":%s}",
+                   kid, seq, iat, keys_json, revoked_json)
+        : snprintf(payload, sizeof payload,
+                   "{\"v\":1,\"typ\":\"trust\",\"kid\":\"%s\",\"seq\":%lld,\"iat\":%lld,\"keys\":%s}",
+                   kid, seq, iat, keys_json);
+    crypto_ed25519_sign(sig, sk, (const uint8_t *)payload, (size_t)n);
+    b64url((const uint8_t *)payload, (size_t)n, a, sizeof a); b64url(sig, 64, b, sizeof b);
+    snprintf(tok, cap, "%s.%s", a, b);
+}
 #define ACCEPT(t, now) bridge_grant_accept((t), strlen(t), "dev_me", (now))
 
 #define PAIR_VEC_COMMIT "f702cdf1bf72bebee09fbe0127e88241b370d9f38fdb3056dc273d03af6eeeae"
@@ -224,6 +238,114 @@ int main(void) {
       CHECK(strcmp(code, other), "another key, another code");
       bridge_pair_code("dev_me", "web", pub, nb, np, other);
       CHECK(strcmp(code, other), "another kind, another code"); }
+
+
+    printf("signed trust list (backend-delivered)\n");
+    {
+      uint8_t s3[32], sk3[64], pub3[32], s4[32], sk4[64], pub4[32];
+      memset(s3, 21, 32); crypto_ed25519_key_pair(sk3, pub3, s3);
+      memset(s4, 22, 32); crypto_ed25519_key_pair(sk4, pub4, s4);
+      char kid3[24], kid4[24], p1[64], p2[64], p3[64], p4[64];
+      kid_of(pub3, kid3); kid_of(pub4, kid4);
+      b64url(pub, 32, p1, sizeof p1);
+      b64url(pub2, 32, p2, sizeof p2);
+      b64url(pub3, 32, p3, sizeof p3);
+      b64url(pub4, 32, p4, sizeof p4);
+      char tl[8192], keys_j[1024], rev_j[256], cert[1024], g[2048];
+      const long long T = NOW + 50000;
+
+      // 1. Refused when GRANT_OFF (cannot bootstrap from wire)
+      unlink(keyfile);
+      bridge_grant_load();
+      snprintf(keys_j, sizeof keys_j, "[{\"pub\":\"%s\",\"kind\":\"mobile\",\"label\":\"Phone 1\"}]", p1);
+      mint_trust(tl, sizeof tl, sk, kid, 1, T, keys_j, NULL);
+      CHECK(bridge_trust_apply(tl, strlen(tl), T) != NULL, "refused when off (cannot bootstrap from wire)");
+      CHECK(bridge_grant_mode() == GRANT_OFF, "remains off after refused bootstrap");
+
+      // 2. Pair Phone 1 locally in enforce mode
+      write_keys("enforce", pub);
+      bridge_grant_load();
+      CHECK(bridge_grant_mode() == GRANT_ENFORCE && bridge_grant_seq() == 0, "starts at seq 0 in enforce");
+
+      // 3. Refused if signed by unknown key or claiming phone kid with wrong key
+      mint_trust(tl, sizeof tl, sk3, kid3, 1, T, keys_j, NULL);
+      CHECK(bridge_trust_apply(tl, strlen(tl), T) != NULL, "unknown signer refused");
+      mint_trust(tl, sizeof tl, sk3, kid, 1, T, keys_j, NULL);
+      CHECK(bridge_trust_apply(tl, strlen(tl), T) != NULL, "forged signature refused");
+
+      // 4. Web key in file cannot sign trust list (mobile only)
+      { FILE *f = fopen(keyfile, "w");
+        fprintf(f, "{\"mode\":\"enforce\",\"keys\":[{\"kind\":\"web\",\"label\":\"w\",\"pub\":\"%s\"}]}", p2);
+        fclose(f);
+        bridge_grant_load();
+        mint_trust(tl, sizeof tl, sk2, kid2, 1, T, keys_j, NULL);
+        CHECK(bridge_trust_apply(tl, strlen(tl), T) != NULL, "non-mobile key cannot sign trust list");
+      }
+
+      // Restore Phone 1 in enforce mode
+      write_keys("enforce", pub);
+      bridge_grant_load();
+
+      // 5. Phone 1 adds Phone 3 (second mobile) + Desktop 4 via seq=1
+      snprintf(keys_j, sizeof keys_j,
+               "[{\"pub\":\"%s\",\"kind\":\"mobile\",\"label\":\"Phone 1\"},"
+               "{\"pub\":\"%s\",\"kind\":\"mobile\",\"label\":\"Phone 2\"},"
+               "{\"pub\":\"%s\",\"kind\":\"desktop\",\"label\":\"Mac\"}]", p1, p3, p4);
+      mint_trust(tl, sizeof tl, sk, kid, 1, T + 2, keys_j, NULL);
+      CHECK(bridge_trust_apply(tl, strlen(tl), T + 2) == NULL, "valid trust list seq=1 accepted");
+      CHECK(bridge_grant_seq() == 1, "seq updated to 1");
+      CHECK(bridge_grant_mode() == GRANT_ENFORCE, "enforce mode preserved");
+
+      // Persists across reload
+      bridge_grant_load();
+      CHECK(bridge_grant_seq() == 1 && bridge_grant_mode() == GRANT_ENFORCE, "seq and mode survive reload");
+
+      // Same seq is idempotent no-op (reconnect)
+      CHECK(bridge_trust_apply(tl, strlen(tl), T + 3) == NULL, "same seq is idempotent no-op");
+
+      // Phone 2 (added by seq=1) can now sign grants AND sign seq=2
+      mint(g, sizeof g, sk3, kid3, "g_p2", "[\"dev_me\"]", T + 4, T + 600, 1);
+      CHECK(ACCEPT(g, T + 4) == NULL && bridge_grant_live(T + 4), "second phone added via trust list can grant");
+
+      // Browser (pub2) with Phone 1's cert gets a live grant
+      mint_cert(cert, sizeof cert, sk, kid, pub2, "key", T + 4, T + 3600);
+      mint_with(g, sizeof g, sk2, kid2, cert, T + 5);
+      CHECK(ACCEPT(g, T + 5) == NULL, "vouched browser grant accepted before revocation");
+
+      // 6. Phone 2 signs seq=2 revoking Browser (kid2) and removing Phone 1
+      snprintf(keys_j, sizeof keys_j, "[{\"pub\":\"%s\",\"kind\":\"mobile\",\"label\":\"Phone 2\"}]", p3);
+      snprintf(rev_j, sizeof rev_j, "[\"%s\"]", kid2);
+      mint_trust(tl, sizeof tl, sk3, kid3, 2, T + 6, keys_j, rev_j);
+      CHECK(bridge_trust_apply(tl, strlen(tl), T + 6) == NULL, "Phone 2 signs seq=2 removing Phone 1 and revoking browser");
+      CHECK(bridge_grant_seq() == 2, "seq updated to 2");
+
+      // Browser grant is refused now even with valid cert if Phone 2 vouches for it!
+      mint_cert(cert, sizeof cert, sk3, kid3, pub2, "key", T + 6, T + 3600);
+      mint_with(g, sizeof g, sk2, kid2, cert, T + 7);
+      CHECK(ACCEPT(g, T + 7) != NULL, "revoked browser refused even with fresh cert");
+
+      // Rollback to seq=1 refused (both by seq and because Phone 1 was removed)
+      snprintf(keys_j, sizeof keys_j, "[{\"pub\":\"%s\",\"kind\":\"mobile\",\"label\":\"Phone 2\"}]", p3);
+      mint_trust(tl, sizeof tl, sk3, kid3, 1, T + 8, keys_j, NULL);
+      CHECK(bridge_trust_apply(tl, strlen(tl), T + 8) != NULL, "rollback to seq=1 refused");
+
+      // 7. Live grant eviction on revocation of a vouched key
+      // Give Desktop 4 a cert from Phone 2, make it live (evict other live grants by advancing time)
+      mint_cert(cert, sizeof cert, sk3, kid3, pub4, "key", T + 1000, T + 5000);
+      mint_with(g, sizeof g, sk4, kid4, cert, T + 1000);
+      CHECK(ACCEPT(g, T + 1000) == NULL && bridge_grant_live(T + 1000), "vouched grant live before revocation");
+      snprintf(rev_j, sizeof rev_j, "[\"%s\",\"%s\"]", kid2, kid4);
+      mint_trust(tl, sizeof tl, sk3, kid3, 3, T + 1001, keys_j, rev_j);
+      CHECK(bridge_trust_apply(tl, strlen(tl), T + 1001) == NULL, "seq=3 revoking live vouched key accepted");
+      CHECK(!bridge_grant_live(T + 1001), "live vouched grant evicted immediately on revocation");
+
+      // 8. Anti-lockout: refusing empty keys or revoking all mobile keys
+      mint_trust(tl, sizeof tl, sk3, kid3, 4, T + 1002, "[]", NULL);
+      CHECK(bridge_trust_apply(tl, strlen(tl), T + 1002) != NULL, "empty keys refused");
+      snprintf(rev_j, sizeof rev_j, "[\"%s\"]", kid3);
+      mint_trust(tl, sizeof tl, sk3, kid3, 4, T + 1002, keys_j, rev_j);
+      CHECK(bridge_trust_apply(tl, strlen(tl), T + 1002) != NULL, "revoking last mobile key refused");
+    }
 
     printf("%s\n", fails ? "FAILED" : "all ok");
     return fails ? 1 : 0;

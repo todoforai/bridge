@@ -49,6 +49,8 @@
 #define GRANT_MAX_TOKEN    4096
 #define CERT_MAX_TOKEN     1024
 #define CERT_MAX_TTL_S     (90 * 24 * 3600)
+#define GRANT_MAX_REVOKED  64
+#define TRUST_MAX_TOKEN    16384
 
 typedef enum { GRANT_OFF = 0, GRANT_LOG, GRANT_ENFORCE } grant_mode_t;
 
@@ -59,6 +61,7 @@ void         bridge_grant_load(void);
 grant_mode_t bridge_grant_mode(void);
 const char  *bridge_grant_err(void);      // "" when the file is fine
 const char  *bridge_grant_path(void);     // "" when off
+int64_t      bridge_grant_seq(void);      // 0 before any signed trust list
 
 // 1 unless the type is on the short exempt list (grant.c): unknown = gated.
 int bridge_grant_gated(const char *type, size_t type_len);
@@ -66,6 +69,12 @@ int bridge_grant_gated(const char *type, size_t type_len);
 // Verify a token for this device and remember it until it expires.
 // NULL = accepted; otherwise why not (static string).
 const char *bridge_grant_accept(const char *tok, size_t tok_len, const char *device_id, int64_t now_s);
+
+// Verify and apply a phone-signed trust list (keys + revoked + monotonic seq).
+// Must be signed by a mobile key already trusted here; never bootstraps trust
+// when off, broken, or /etc-managed. Preserves current mode (log/enforce).
+// NULL = accepted (or already at same seq); otherwise why not (static string).
+const char *bridge_trust_apply(const char *tok, size_t tok_len, int64_t now_s);
 
 // 1 while some accepted grant is unexpired and its key still trusted.
 // Re-reads the key file at most once a second.
