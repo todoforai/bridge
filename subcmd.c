@@ -1,7 +1,11 @@
 // CLI subcommands: login / logout / enroll / whoami / help.
 
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE
+#endif
 
 #include "subcmd.h"
 
@@ -10,12 +14,23 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#ifdef _WIN32
+#include <conio.h>
+#include <io.h>
+#define isatty _isatty
+#else
+#include <sys/select.h>
+#include <termios.h>
+#include <unistd.h>
+#endif
 
 #include "args.h"
 #include "identity.h"
 #include "noise.h"
 
+#ifndef SUBCMD_LOGIN_GIVEN   // test/test_pair_login.c brings login.h, with the backend replaced
 #define LOGIN_IMPLEMENTATION
+#endif
 #include "login.h"
 #include "grant.h"
 
@@ -156,6 +171,68 @@ static int redeem_enroll_token(const char *token, const char *device_name,
     return 0;
 }
 
+static int pair_run(const char *addr, const login_credentials_t *creds, int skippable);
+#define PAIR_SKIPPED 2
+
+// A person just signed this machine in from its terminal: the moment to pair
+// their phone too, so one command does both. Only where nothing is trusted yet
+// (no key file, here or from IT), and never in the way: Enter skips, and a
+// pairing that fails leaves the machine signed in and says how to retry.
+static int g_pair_on_login = 1;   // login --no-pair
+
+static void pair_after_login(const char *host, const char *port_s) {
+    login_credentials_t creds;
+    char addr[280];
+    if (!g_pair_on_login || !isatty(0) || !isatty(1)) return;
+    bridge_grant_load();
+    if (bridge_grant_mode() != GRANT_OFF) return;
+    memset(&creds, 0, sizeof creds);
+    if (login_load_credentials(&creds) < 0 || !creds.device_id[0] || !creds.device_secret[0] || !creds.backend_pubkey[0]) return;
+    resolve_backend_addr(host, port_s, addr, sizeof addr);
+    printf("\nOne more step keeps this machine yours even if our servers are breached:\nit then runs only what your own devices sign.\n");
+    int rc = pair_run(addr, &creds, 1);
+    if (rc == PAIR_SKIPPED) printf("Skipped.\n");
+    else if (rc != 0) fprintf(stderr, "Not paired; this machine is signed in all the same. Retry with `todoforai-bridge trust pair`.\n");
+}
+
+int cmd_login(int argc, char **argv) {
+    // Note: --profile is intentionally undocumented (advanced/dev multi-account).
+    static const char *USAGE = "login [--device-name NAME] [--token TOKEN] [--no-browser] [--no-pair]";
+    const char *device_name = NULL;
+    const char *token       = NULL;
+    const char *host        = NULL;
+    const char *port_s      = NULL;
+    const char *profile     = NULL;
+    ko_longopt_t longopts[] = {
+        { "help",          ko_no_argument,       'h' },
+        { "device-name",   ko_required_argument, 'n' },
+        { "token",         ko_required_argument, 't' },
+        { "host",          ko_required_argument, 'H' },
+        { "port",          ko_required_argument, 'p' },
+        { "profile",       ko_required_argument, 'P' },
+        { "no-browser",    ko_no_argument,       'B' },
+        { "no-pair",       ko_no_argument,       'N' },
+        { 0, 0, 0 }
+    };
+    ketopt_t opt = KETOPT_INIT;
+    int c;
+    while ((c = ketopt(&opt, argc, argv, 1, "hn:t:H:p:P:", longopts)) >= 0) {
+        if      (c == 'h') { cli_usage(stdout, "todoforai-bridge", USAGE); return CMD_RC_HELP; }
+        else if (c == 'B') login_set_open_browser(0);
+        else if (c == 'N') g_pair_on_login = 0;
+        else if (c == 'n') device_name = opt.arg;
+        else if (c == 't') token = opt.arg;
+        else if (c == 'H') host = opt.arg;
+        else if (c == 'p') port_s = opt.arg;
+        else if (c == 'P') profile = opt.arg;
+        else cli_parse_error("todoforai-bridge", USAGE, argc, argv, &opt, c);
+    }
+    // Mirror the daemon: a local --host with no explicit --profile logs into
+    // the "dev" profile so dev creds land in the same place the daemon reads.
+    if (bridge_select_profile(profile, host) < 0) return 2;
+    return bridge_login_run(device_name, token, host, port_s);
+}
+
 // ── login subcommand ────────────────────────────────────────────────────────
 
 int bridge_login_run(const char *device_name, const char *token,
@@ -190,43 +267,9 @@ int bridge_login_run(const char *device_name, const char *token,
     char identity[1024];
     const char *identity_arg = bridge_identity_json(identity, sizeof(identity), 1) >= 0
                                  ? identity : NULL;
-    return login_device_flow(addr_buf, "bridge", device_name, identity_arg) == 0 ? 0 : 1;
-}
-
-int cmd_login(int argc, char **argv) {
-    // Note: --profile is intentionally undocumented (advanced/dev multi-account).
-    static const char *USAGE = "login [--device-name NAME] [--token TOKEN] [--no-browser]";
-    const char *device_name = NULL;
-    const char *token       = NULL;
-    const char *host        = NULL;
-    const char *port_s      = NULL;
-    const char *profile     = NULL;
-    ko_longopt_t longopts[] = {
-        { "help",          ko_no_argument,       'h' },
-        { "device-name",   ko_required_argument, 'n' },
-        { "token",         ko_required_argument, 't' },
-        { "host",          ko_required_argument, 'H' },
-        { "port",          ko_required_argument, 'p' },
-        { "profile",       ko_required_argument, 'P' },
-        { "no-browser",    ko_no_argument,       'B' },
-        { 0, 0, 0 }
-    };
-    ketopt_t opt = KETOPT_INIT;
-    int c;
-    while ((c = ketopt(&opt, argc, argv, 1, "hn:t:H:p:P:", longopts)) >= 0) {
-        if      (c == 'h') { cli_usage(stdout, "todoforai-bridge", USAGE); return CMD_RC_HELP; }
-        else if (c == 'B') login_set_open_browser(0);
-        else if (c == 'n') device_name = opt.arg;
-        else if (c == 't') token = opt.arg;
-        else if (c == 'H') host = opt.arg;
-        else if (c == 'p') port_s = opt.arg;
-        else if (c == 'P') profile = opt.arg;
-        else cli_parse_error("todoforai-bridge", USAGE, argc, argv, &opt, c);
-    }
-    // Mirror the daemon: a local --host with no explicit --profile logs into
-    // the "dev" profile so dev creds land in the same place the daemon reads.
-    if (bridge_select_profile(profile, host) < 0) return 2;
-    return bridge_login_run(device_name, token, host, port_s);
+    if (login_device_flow(addr_buf, "bridge", device_name, identity_arg) != 0) return 1;
+    pair_after_login(host, port_s);
+    return 0;
 }
 
 // ── enroll subcommand ───────────────────────────────────────────────────────
@@ -336,6 +379,99 @@ static int pair_rpc(const char *addr, const login_credentials_t *c, const char *
     return 0;
 }
 
+// Enter pressed on the terminal within `ms`? The line is consumed.
+static int enter_within(int ms) {
+#ifdef _WIN32
+    for (; ms > 0; ms -= 100) {
+        while (_kbhit()) { int ch = _getch(); if (ch == '\r' || ch == '\n') return 1; }
+        login_sleep_ms(100);
+    }
+    return 0;
+#else
+    fd_set in; FD_ZERO(&in); FD_SET(0, &in);
+    struct timeval tv = { ms / 1000, (ms % 1000) * 1000 };
+    if (select(1, &in, NULL, NULL, &tv) <= 0) return 0;
+    char line[64];
+    return fgets(line, sizeof line, stdin) != NULL;
+#endif
+}
+
+// Drop what was typed before the question was on screen: an Enter meant for
+// the wait must not answer for a code nobody has compared yet.
+static void discard_typed(void) {
+#ifdef _WIN32
+    while (_kbhit()) (void)_getch();
+#else
+    (void)tcflush(0, TCIFLUSH);
+#endif
+}
+
+// The exchange with whichever of the owner's devices answers. `skippable`: Enter
+// gives up the wait (sign-in offers pairing; it must not hold anyone up).
+// 0 = paired, PAIR_SKIPPED, 1 = failed (said on stderr).
+static int pair_run(const char *addr, const login_credentials_t *creds, int skippable) {
+    uint8_t nb[PAIR_NONCE], np[PAIR_NONCE], pub[32];
+    uint8_t commit[32];
+    char commit_s[65], extra[160];
+    static char resp[LOGIN_CONFIG_MAX];
+    if (noise_random(nb, sizeof nb) != 0) { fprintf(stderr, "error: no randomness\n"); return 1; }
+    bridge_pair_commit(nb, commit);
+    login_hex_encode(commit_s, commit, sizeof commit);
+    snprintf(extra, sizeof extra, ",\"commit\":\"%s\"", commit_s);
+    if (pair_rpc(addr, creds, "cli.pair.init", extra, resp, sizeof resp) < 0) return 1;
+
+    printf(skippable ? "Your phone is asking to pair with this machine: open the alert, or TODO for AI, Settings, Pair with a machine.\n"
+                       "Waiting for it (Enter skips; `todoforai-bridge trust pair` does it later)...\n"
+                     : "Open TODO for AI on your phone: Settings, Pair with a machine.\nWaiting for it (5 minutes)...\n");
+    fflush(stdout);
+    char pub_s[80] = "", np_s[40] = "", kind[16] = "", label[128] = "";
+    for (int i = 0; i < 150 && !pub_s[0]; i++) {
+        if (!skippable) login_sleep_ms(2000);
+        else if (enter_within(2000)) return PAIR_SKIPPED;
+        if (pair_rpc(addr, creds, "cli.pair.poll", "", resp, sizeof resp) < 0) return 1;
+        json_find_string(resp, "pub", pub_s, sizeof pub_s);
+    }
+    if (!pub_s[0]) { fprintf(stderr, "error: no phone answered\n"); return 1; }
+    json_find_string(resp, "nonce", np_s, sizeof np_s);
+    json_find_string(resp, "kind",  kind, sizeof kind);
+    json_find_string(resp, "label", label, sizeof label);
+    if (strlen(pub_s) != 64 || login_hex_decode(pub, sizeof pub, pub_s) < 0 ||
+        strlen(np_s) != 2 * PAIR_NONCE || login_hex_decode(np, sizeof np, np_s) < 0) {
+        fprintf(stderr, "error: the answer was malformed\n"); return 1;
+    }
+    static const char *const KINDS[] = { "mobile", "web", "desktop", "cli" };
+    int known = 0;
+    for (size_t i = 0; i < sizeof KINDS / sizeof *KINDS; i++) known |= !strcmp(kind, KINDS[i]);
+    if (!known) { fprintf(stderr, "error: the answer was malformed\n"); return 1; }
+    plain(label);
+
+    // Only now, with the key fixed, does the nonce leave this machine.
+    char nb_s[2 * PAIR_NONCE + 1], code[PAIR_CODE + 1];
+    login_hex_encode(nb_s, nb, sizeof nb);
+    snprintf(extra, sizeof extra, ",\"nonce\":\"%s\"", nb_s);
+    if (pair_rpc(addr, creds, "cli.pair.reveal", extra, resp, sizeof resp) < 0) return 1;
+    bridge_pair_code(creds->device_id, kind, pub, nb, np, code);
+
+    char ans[8];
+    const char *why;
+    discard_typed();
+    printf("\n  %.4s-%s\n\n%s (%s) must show the same code.\nPress Enter if it does, or type n: ", code, code + 4, label[0] ? label : "Your device", kind);
+    fflush(stdout);
+    if (!fgets(ans, sizeof ans, stdin) || (ans[0] != '\n' && ans[0] != 'y' && ans[0] != 'Y')) why = "not paired";
+    else why = bridge_grant_trust(pub, kind, label);
+
+    // The decision is made and kept here; the phone is only told, so it knows whether to sign for us.
+    snprintf(extra, sizeof extra, ",\"commit\":\"%s\",\"accepted\":%s", commit_s, why ? "false" : "true");
+    int told = pair_rpc(addr, creds, "cli.pair.finish", extra, resp, sizeof resp) == 0;
+    if (why) { fprintf(stderr, "error: %s\n", why); return 1; }
+    if (!told) { fprintf(stderr, "The key is saved, but your phone does not know it. Run `todoforai-bridge trust pair` again.\n"); return 1; }
+    printf("Your phone should now say it is paired. If it does not, run this again with its screen open.\n");
+    if (bridge_grant_mode() != GRANT_ENFORCE)
+        printf("\nMode is log: nothing is refused yet, the bridge only reports what it would refuse.\n"
+               "Once your phone's grants arrive as expected, turn protection on:\n  todoforai-bridge trust mode enforce\n");
+    return 0;
+}
+
 int cmd_trust_pair(int argc, char **argv) {
     static const char *USAGE = "trust pair";
     const char *host = NULL, *port_s = NULL, *profile = NULL;
@@ -362,63 +498,7 @@ int cmd_trust_pair(int argc, char **argv) {
     }
     char addr[280];
     resolve_backend_addr(host, port_s, addr, sizeof addr);
-
-    uint8_t nb[PAIR_NONCE], np[PAIR_NONCE], pub[32];
-    uint8_t commit[32];
-    char commit_s[65], extra[160];
-    static char resp[LOGIN_CONFIG_MAX];
-    if (noise_random(nb, sizeof nb) != 0) { fprintf(stderr, "error: no randomness\n"); return 1; }
-    bridge_pair_commit(nb, commit);
-    login_hex_encode(commit_s, commit, sizeof commit);
-    snprintf(extra, sizeof extra, ",\"commit\":\"%s\"", commit_s);
-    if (pair_rpc(addr, &creds, "cli.pair.init", extra, resp, sizeof resp) < 0) return 1;
-
-    printf("Open TODO for AI on your phone: Settings, Pair with a machine.\nWaiting for it (5 minutes)...\n");
-    fflush(stdout);
-    char pub_s[80] = "", np_s[40] = "", kind[16] = "", label[128] = "";
-    for (int i = 0; i < 150 && !pub_s[0]; i++) {
-        login_sleep_ms(2000);
-        if (pair_rpc(addr, &creds, "cli.pair.poll", "", resp, sizeof resp) < 0) return 1;
-        json_find_string(resp, "pub", pub_s, sizeof pub_s);
-    }
-    if (!pub_s[0]) { fprintf(stderr, "error: no phone answered\n"); return 1; }
-    json_find_string(resp, "nonce", np_s, sizeof np_s);
-    json_find_string(resp, "kind",  kind, sizeof kind);
-    json_find_string(resp, "label", label, sizeof label);
-    if (strlen(pub_s) != 64 || login_hex_decode(pub, sizeof pub, pub_s) < 0 ||
-        strlen(np_s) != 2 * PAIR_NONCE || login_hex_decode(np, sizeof np, np_s) < 0) {
-        fprintf(stderr, "error: the answer was malformed\n"); return 1;
-    }
-    static const char *const KINDS[] = { "mobile", "web", "desktop", "cli" };
-    int known = 0;
-    for (size_t i = 0; i < sizeof KINDS / sizeof *KINDS; i++) known |= !strcmp(kind, KINDS[i]);
-    if (!known) { fprintf(stderr, "error: the answer was malformed\n"); return 1; }
-    plain(label);
-
-    // Only now, with the key fixed, does the nonce leave this machine.
-    char nb_s[2 * PAIR_NONCE + 1], code[PAIR_CODE + 1];
-    login_hex_encode(nb_s, nb, sizeof nb);
-    snprintf(extra, sizeof extra, ",\"nonce\":\"%s\"", nb_s);
-    if (pair_rpc(addr, &creds, "cli.pair.reveal", extra, resp, sizeof resp) < 0) return 1;
-    bridge_pair_code(creds.device_id, kind, pub, nb, np, code);
-
-    char ans[8];
-    const char *why;
-    printf("\n  %.4s-%s\n\n%s (%s) must show the same code.\nPress Enter if it does, or type n: ", code, code + 4, label[0] ? label : "Your device", kind);
-    fflush(stdout);
-    if (!fgets(ans, sizeof ans, stdin) || (ans[0] != '\n' && ans[0] != 'y' && ans[0] != 'Y')) why = "not paired";
-    else why = bridge_grant_trust(pub, kind, label);
-
-    // The decision is made and kept here; the phone is only told, so it knows whether to sign for us.
-    snprintf(extra, sizeof extra, ",\"commit\":\"%s\",\"accepted\":%s", commit_s, why ? "false" : "true");
-    int told = pair_rpc(addr, &creds, "cli.pair.finish", extra, resp, sizeof resp) == 0;
-    if (why) { fprintf(stderr, "error: %s\n", why); return 1; }
-    if (!told) { fprintf(stderr, "The key is saved, but your phone does not know it. Run `todoforai-bridge trust pair` again.\n"); return 1; }
-    printf("Your phone should now say it is paired. If it does not, run this again with its screen open.\n");
-    if (bridge_grant_mode() != GRANT_ENFORCE)
-        printf("\nMode is log: nothing is refused yet, the bridge only reports what it would refuse.\n"
-               "Once your phone's grants arrive as expected, turn protection on:\n  todoforai-bridge trust mode enforce\n");
-    return 0;
+    return pair_run(addr, &creds, 0);
 }
 
 // ── whoami subcommand ───────────────────────────────────────────────────────
