@@ -20,6 +20,7 @@
 #define isatty _isatty
 #else
 #include <sys/select.h>
+#include <termios.h>
 #include <unistd.h>
 #endif
 
@@ -395,6 +396,16 @@ static int enter_within(int ms) {
 #endif
 }
 
+// Drop what was typed before the question was on screen: an Enter meant for
+// the wait must not answer for a code nobody has compared yet.
+static void discard_typed(void) {
+#ifdef _WIN32
+    while (_kbhit()) (void)_getch();
+#else
+    (void)tcflush(0, TCIFLUSH);
+#endif
+}
+
 // The exchange with whichever of the owner's devices answers. `skippable`: Enter
 // gives up the wait (sign-in offers pairing; it must not hold anyone up).
 // 0 = paired, PAIR_SKIPPED, 1 = failed (said on stderr).
@@ -443,6 +454,7 @@ static int pair_run(const char *addr, const login_credentials_t *creds, int skip
 
     char ans[8];
     const char *why;
+    discard_typed();
     printf("\n  %.4s-%s\n\n%s (%s) must show the same code.\nPress Enter if it does, or type n: ", code, code + 4, label[0] ? label : "Your device", kind);
     fflush(stdout);
     if (!fgets(ans, sizeof ans, stdin) || (ans[0] != '\n' && ans[0] != 'y' && ans[0] != 'Y')) why = "not paired";
