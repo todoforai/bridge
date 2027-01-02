@@ -588,7 +588,7 @@ static int output_tail_is_prompt(const session_t *s) {
     "tfa-videogen() { '%s' __cli tfa-videogen \"$@\"; }; tfa-music() { '%s' __cli tfa-music \"$@\"; }; " \
     "tfa-stt() { '%s' __cli tfa-stt \"$@\"; }; tfa-tts() { '%s' __cli tfa-tts \"$@\"; }; tfa-speech() { '%s' __cli tfa-speech \"$@\"; }; tfa-sfx() { '%s' __cli tfa-sfx \"$@\"; }; " \
     "tfa-treg() { '%s' __cli tfa-treg \"$@\"; }; tfa-device() { '%s' __cli tfa-device \"$@\"; }; tfa-classify() { '%s' __cli tfa-classify \"$@\"; }; " \
-    "tfa-summary() { '%s' __cli tfa-summary \"$@\"; }; tfa-review() { '%s' __cli tfa-review \"$@\"; }; tfa-explore() { '%s' __cli tfa-explore \"$@\"; }; tfa-handoff() { '%s' __cli tfa-handoff \"$@\"; }; " WEBFETCH_SHIM_FMT ADB_SHIM_FMT
+    "tfa-summary() { '%s' __cli tfa-summary \"$@\"; }; tfa-review() { '%s' __cli tfa-review \"$@\"; }; tfa-explore() { '%s' __cli tfa-explore \"$@\"; }; tfa-handoff() { '%s' __cli tfa-handoff \"$@\"; }; tfa-wait() { '%s' __cli tfa-wait \"$@\"; }; " WEBFETCH_SHIM_FMT ADB_SHIM_FMT
 #endif
 
 typedef struct {
@@ -1679,9 +1679,17 @@ static void park_step(edge_t *e, session_t *s, int password_prompt, const char *
 
 // BridgeHandler prefixes owner TODO runs with this exact export. Shared runs
 // carry an additional actor assignment and are not eligible for local RUN.
-static void owner_run_token(char out[80], const char *cmd) {
+// A signed command (grant.h) cannot be prefixed: its token is the frame's "token".
+static void owner_run_token(char out[80], const char *cmd, const char *msg, size_t msg_len) {
     static const char prefix[] = "export TODOFORAI_API_TOKEN=dst_";
+    const char *t; size_t tl;
     out[0] = 0;
+    if (json_get_str(msg, msg_len, "token", &t, &tl)) {
+        if (tl != 68 || memcmp(t, "dst_", 4)) return;
+        for (size_t i = 4; i < tl; i++) if (!strchr("0123456789abcdef", t[i]) || !t[i]) return;
+        memcpy(out, t, 68); out[68] = 0;
+        return;
+    }
     if (strncmp(cmd, prefix, sizeof prefix - 1)) return;
     const char *hex = cmd + sizeof prefix - 1;
     if (strspn(hex, "0123456789abcdef") != 64 || strncmp(hex + 64, ";\n", 2)) return;
@@ -2937,6 +2945,11 @@ static int grant_gate(edge_t *e, const char *type, size_t type_len, const char *
     int live = bridge_grant_live(now);               // also picks up a changed key file
     grant_mode_t mode = bridge_grant_mode();
     if (mode == GRANT_OFF || live) return 1;
+    if (type_len == 3 && memcmp(type, "run", 3) == 0) {     // a command signed ahead needs no live grant
+        const char *why = bridge_order_check(msg, msg_len, e->device_id, now);
+        if (!why) return 1;
+        if (*why) fprintf(stderr, "grant: signed command not accepted: %s\n", why);
+    }
     if (mode == GRANT_LOG) {
         static int64_t last; static unsigned held;
         if (now - last >= 10) {                       // data frames would flood the log
@@ -3348,7 +3361,7 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
         s->deadline_ms = timeout_ms > 0 ? monotonic_ms() + timeout_ms : 0;
 
         if (e->local_token) strcpy(s->run_token, e->local_token);
-        else owner_run_token(s->run_token, cmd);
+        else owner_run_token(s->run_token, cmd, msg, msg_len);
         // Resolve this RUN's output policy from `output` (safe|wide|full|raw).
         // Absent ⇒ "safe". The bridge owns head/tail cut + line cap from here;
         // the backend just concatenates the OUTPUT frames we emit.
@@ -3358,8 +3371,8 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
         // Trailing `| tail -N` → bridge-side cut (see strip_trailing_tail).
         // cmd.exe has no tail; leave that dialect alone.
         // Background-capable runs keep the pipeline literal: the task file
-        // must hold what the command itself prints.
-        if (!s->cmd_mode && !bg_now && !bg_park && ob_tail_strip_ok(&s->ob)) {
+        // must hold what the command itself prints. A signed command runs as signed.
+        if (!s->cmd_mode && json_get_type(msg, msg_len, "order") == JT_NONE && !bg_now && !bg_park && ob_tail_strip_ok(&s->ob)) {
             size_t plen = 0;
             long tl = strip_trailing_tail(cmd, cmd_len, &plen);
             if (tl > 0) { cmd_len = plen; ob_set_tail_lines(&s->ob, tl); }
@@ -3476,7 +3489,7 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
                 }
                 q[qn] = '\0';
 #ifdef _WIN32
-                int dn = snprintf(dshim, sizeof dshim, DETACH_SHIM_FMT, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q);  // one per %s (DETACH + ADB + TAIL)
+                int dn = snprintf(dshim, sizeof dshim, DETACH_SHIM_FMT, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q, q);  // one per %s (DETACH + ADB + TAIL)
 #else
                 int dn = snprintf(dshim, sizeof dshim, TAIL_SHIM_FMT, q);
 #endif

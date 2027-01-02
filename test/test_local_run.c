@@ -186,7 +186,7 @@ int main(int argc, char **argv) {
     CHECK(until(e,fd,"error",2000) && strstr(g_in,"EXPIRED"),"[expired] %s",g_in);
     close(fd);
     char scratch[80];
-    owner_run_token(scratch,"export TODOFORAI_API_TOKEN=dst_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa TODOFORAI_USER_ID='actor';\ntrue");
+    owner_run_token(scratch,"export TODOFORAI_API_TOKEN=dst_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa TODOFORAI_USER_ID='actor';\ntrue", "{}", 2);
     CHECK(!*scratch && !live_run_token(e,scoped),"[shared or expired]");
 
     printf(fails ? "FAILED: %d\n" : "local run: ok\n", fails);

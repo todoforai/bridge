@@ -460,8 +460,8 @@ int bridge_identity_json(char *out, size_t out_cap, int top_level) {
     // Capability: preview:tcp_* frames (preview_tcp.h).
     if (json_emit_raw(out, out_cap, &u, ",\"previewTcp\":true", 18) < 0) return -1;
     {
-        char mf[32];
-        int mn = snprintf(mf, sizeof mf, ",\"maxFrame\":%d", BRIDGE_MAX_RECV_FRAME);
+        char mf[64];
+        int mn = snprintf(mf, sizeof mf, ",\"maxFrame\":%d,\"signedCommands\":true", BRIDGE_MAX_RECV_FRAME);
         if (json_emit_raw(out, out_cap, &u, mf, (size_t)mn) < 0) return -1;
     }
     if (g_identity_cloud_ssh && strcmp(id.device_type, "PC") == 0 &&

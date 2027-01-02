@@ -194,6 +194,53 @@ int main(void) {
     CHECK(ACCEPT("eyJ2IjoxLCJqdGkiOiJncnRfcGhvbmUiLCJraWQiOiJrZXlfN2I2YTE0MDVlNDdiIiwiZGV2aWNlcyI6WyJkZXZfbWUiXSwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwODY0MDB9.TCEttGOgPtdmwzUiDtidr2i3r5c-XXqB8hC4_sC3StUl_jtzxr-5c_TwZga_52wbWP1qR5k6ymYHLt0MjjieCg", 1800000000) == NULL, "a grant signed by the phone app verifies");
     CHECK(ACCEPT("eyJ2IjoxLCJqdGkiOiJncnRfd2ViIiwia2lkIjoia2V5XzZlNWUzNmE5NjMzYiIsImNlcnQiOiJleUoySWpveExDSjBlWEFpT2lKclpYa2lMQ0pyYVdRaU9pSnJaWGxmTjJJMllURTBNRFZsTkRkaUlpd2ljSFZpSWpvaU1tbHVjRmQzVEdkRVgyOVdXa1prTVMxNE1ISnZhVXRvYkVSUFZqZHhRbkpzVDB4QlZqZGxMV0ZrUVNJc0ltdHBibVFpT2lKM1pXSWlMQ0pwWVhRaU9qRTRNREF3TURBd01EQXNJbVY0Y0NJNk1UZ3dOemMzTmpBd01IMC5VVWI3UkhPRW9WUU42Skp1NTMwd3JzQlMwYzBKSno1VWJWUHJyMEhoM0ljVUNTeEk2RXRNRGF1NHBvX0FtMXR6aXNDSnFyV1gwbTdSdXNSNTE0X1VEdyIsImRldmljZXMiOlsiZGV2X21lIl0sImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDg2NDAwfQ.IkV2AGXPK6_3eANZ5fxvyHCflK4zOV3fT_gv9ZEPG9XsrK4hV1Xtn51c0M_OzFKNTLx9N5czZigWeiOmcCQWCQ", 1800000000) == NULL, "and one by a browser it vouches for");
 
+    { // A tfa-wait check exactly as the phone app signs it and the backend sends it.
+      static const char F[] = "{\"type\":\"run\",\"blockId\":\"b\",\"cmdB64\":\"%s\",\"order\":\"%s\"}";
+      static const char C[] = "bz0kKG1rdGVtcCk7IGU9JChta3RlbXApOyAoCmVjaG8gaGkKKSA8Ii9kZXYvbnVsbCIgPiIkbyIgMj4iJGUiOyByYz0kPzsgY2F0ICIkbyI7IGVjaG87IGVjaG8gX19URkFfV0FUQ0hfNDNmNDM5NzhjYmFhMDIxN19fOyB0YWlsIC1jIDE1MDAgIiRlIjsgcm0gLWYgIiRvIiAiJGUiOyBleGl0ICRyYw==";
+      static const char O[] = "eyJ2IjoyLCJ0eXAiOiJjbWQiLCJqdGkiOiJjbWRfcGhvbmUiLCJraWQiOiJrZXlfN2I2YTE0MDVlNDdiIiwiZGV2aWNlcyI6WyJkZXZfbWUiXSwiY21kIjoiNjFhYWMzOTkwMTdmY2E2ZGU1MTdmMDIzMjY0NTNmMTVjMjFmZDgwNDBhZWQ1ZTY3MDM2NjY4ZTFmYTcyMjU3YyIsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAyNTkyMDAwfQ.hywkqiLQm0tYWVkhz1TA4ImfHnKDwFy2pzSm7f9kEmGYAWhg1t_R5Uq5cWw3Jmcpa3W69GjWR_wzkd8tNfi6AA";
+      char f[2000]; int n = snprintf(f, sizeof f, F, C, O);
+      CHECK(bridge_order_check(f, (size_t)n, "dev_me", 1800000000 + 29 * 86400) == NULL, "a check signed by the phone app runs on day 29");
+      CHECK(bridge_order_check(f, (size_t)n, "dev_me", 1800000000 + 30 * 86400) != NULL, "and not on day 30");
+      n = snprintf(f, sizeof f, F, "ZWNobyBoaQ==", O);
+      CHECK(bridge_order_check(f, (size_t)n, "dev_me", 1800000000) != NULL, "nor does its bare command"); }
+
+    printf("the machine's own word for a check\n");
+    { static const char F[] = "{\"type\":\"run\",\"blockId\":\"b\",\"cmdB64\":\"%s\",\"order\":\"%s\"}";
+      // wrapCheck('echo hi') as the backend sends it (above): the shim must sign those very bytes.
+      static const char C[] = "bz0kKG1rdGVtcCk7IGU9JChta3RlbXApOyAoCmVjaG8gaGkKKSA8Ii9kZXYvbnVsbCIgPiIkbyIgMj4iJGUiOyByYz0kPzsgY2F0ICIkbyI7IGVjaG87IGVjaG8gX19URkFfV0FUQ0hfNDNmNDM5NzhjYmFhMDIxN19fOyB0YWlsIC1jIDE1MDAgIiRlIjsgcm0gLWYgIiRvIiAiJGUiOyBleGl0ICRyYw==";
+      const long long T = 1900000000; char tok[GRANT_MAX_TOKEN], f[3000], keypath[900], khex[80] = ""; int n;
+      snprintf(keypath, sizeof keypath, "%s/check-key", cfg);
+      remove(keyfile);
+      CHECK(bridge_check_sign("echo hi", "dev_me", T, tok, sizeof tok) != NULL, "gate off: nothing is signed");
+      { FILE *k = fopen(keypath, "r"); CHECK(k == NULL, "and no key is made"); if (k) fclose(k); }
+      { FILE *k = fopen(keyfile, "w"); fputs("{\"mode\":\"enforce\",\"keys\":[]}", k); fclose(k); }
+      CHECK(bridge_check_sign("echo hi", "dev_me", T, tok, sizeof tok) == NULL, "a check typed here is signed");
+      n = snprintf(f, sizeof f, F, C, tok);
+      CHECK(bridge_order_check(f, (size_t)n, "dev_me", T + 1) == NULL, "and runs as the backend sends it");
+      CHECK(bridge_order_check(f, (size_t)n, "dev_me", T + 29 * 86400) == NULL, "still on day 29");
+      CHECK(bridge_order_check(f, (size_t)n, "dev_me", T + 30 * 86400) != NULL, "not on day 30");
+      CHECK(bridge_order_check(f, (size_t)n, "dev_other", T + 2) != NULL, "not on another machine");
+      n = snprintf(f, sizeof f, F, "ZWNobyBoaQ==", tok);
+      CHECK(bridge_order_check(f, (size_t)n, "dev_me", T + 3) != NULL, "another command does not");
+      // The same key signs a grant: it must open nothing.
+      { FILE *k = fopen(keypath, "r"); CHECK(k && fread(khex, 1, 64, k) == 64, "the key is kept beside the key file"); if (k) fclose(k); }
+      { uint8_t sd[32], sks[64], pubs[32]; char kids[24], g[1200];
+        for (int i = 0; i < 32; i++) { unsigned b = 0; sscanf(khex + 2 * i, "%2x", &b); sd[i] = (uint8_t)b; }
+        crypto_ed25519_key_pair(sks, pubs, sd); kid_of(pubs, kids);
+        mint(g, sizeof g, sks, kids, "self", "[\"dev_me\"]", T + 4, T + 604, 1);
+        CHECK(ACCEPT(g, T + 4) != NULL, "its key signs no grant"); }
+      char again[GRANT_MAX_TOKEN];
+      CHECK(bridge_check_sign("echo hi", "dev_me", T, again, sizeof again) == NULL && strcmp(again, tok), "a second signature is its own token");
+      n = snprintf(f, sizeof f, F, C, tok);
+      { FILE *k = fopen(keyfile, "w"); fputs("{broken", k); fclose(k); }
+      CHECK(bridge_order_check(f, (size_t)n, "dev_me", T + 5) != NULL, "unusable key file: its checks stop");
+      CHECK(bridge_check_sign("echo hi", "dev_me", T + 5, again, sizeof again) != NULL, "and it signs none");
+      { FILE *k = fopen(keyfile, "w"); fputs("{\"mode\":\"enforce\",\"keys\":[]}", k); fclose(k); }
+      CHECK(bridge_order_check(f, (size_t)n, "dev_me", T + 6) == NULL, "key file mended: they run again");
+      remove(keypath);
+      CHECK(bridge_order_check(f, (size_t)n, "dev_me", T + 7) != NULL, "key gone: its checks stop");
+      remove(keyfile); }
+
     printf("a device the phone vouches for\n");
     { const long long T = 2100000000, DAY = 86400; char cert[1000], g[3000];
       uint8_t sk3[64], pub3[32]; char kid3[24]; memset(seed, 11, 32); crypto_ed25519_key_pair(sk3, pub3, seed); kid_of(pub3, kid3);
