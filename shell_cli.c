@@ -1155,7 +1155,7 @@ int cli_output(int fd, const char *text, size_t n) {
 
 const char *const BRIDGE_CLI_NAMES[] = { "tfa-search", "tfa-question", "tfa-show", "tfa-settings", "tfa-memory", "tfa-files", "tfa-surface",
     "tfa-imagegen", "tfa-videogen", "tfa-music", "tfa-stt", "tfa-tts", "tfa-sfx", "tfa-speech", "tfa-treg", "tfa-device", "tfa-classify",
-    "tfa-summary", "tfa-explore", "tfa-review", "tfa-handoff", "tfa-webfetch", "tfa-wait", NULL };
+    "tfa-summary", "tfa-explore", "tfa-review", "tfa-handoff", "tfa-webfetch", "tfa-wait", "tfa-messenger", NULL };
 
 int bridge_cli_builtin(const char *name) {
     for (int i = 0; BRIDGE_CLI_NAMES[i]; i++) if (strcmp(name, BRIDGE_CLI_NAMES[i]) == 0) return 1;
