@@ -254,7 +254,12 @@ static const char *vouched(const char *grant, size_t gl, const char *kid, int64_
     return strcmp(own, kid) ? "cert is for another key" : NULL;
 }
 
-const char *bridge_grant_accept(const char *tok, size_t tok_len, const char *device_id, int64_t now_s) {
+// What a verified token says. `payload` is the static buffer of verify().
+typedef struct { const char *payload; size_t len; char jti[64]; const gkey_t *key; int64_t exp; } claims_t;
+
+// The checks every token shares: version, signature, lifetime, this machine.
+static const char *verify(const char *tok, size_t tok_len, int version, int64_t max_ttl,
+                          const char *device_id, int64_t now_s, claims_t *out) {
     reload(now_s);
     if (tok_len == 0 || tok_len > GRANT_MAX_TOKEN) return "grant missing or too long";
 
@@ -265,11 +270,11 @@ const char *bridge_grant_accept(const char *tok, size_t tok_len, const char *dev
     if (why) return why;
 
     const char *p = (const char *)payload;
-    char kid[24], jti[64]; size_t x = 0;
+    char kid[24]; size_t x = 0;
     long long v = 0, iat = 0, exp = 0, until = INT64_MAX;
-    if (json_get_i64(p, pl, "v", &v) != 1 || v != 1) return "unsupported grant version";
+    if (json_get_i64(p, pl, "v", &v) != 1 || v != version) return "unsupported grant version";
     if (!json_get_str_decoded(p, pl, "kid", kid, sizeof kid, &x)) return "grant without kid";
-    if (!json_get_str_decoded(p, pl, "jti", jti, sizeof jti, &x) || x == 0) return "grant without jti";
+    if (!json_get_str_decoded(p, pl, "jti", out->jti, sizeof out->jti, &x) || x == 0) return "grant without jti";
     if (json_get_i64(p, pl, "iat", &iat) != 1 || json_get_i64(p, pl, "exp", &exp) != 1) return "grant without iat/exp";
 
     // Signature first: nothing below is believed until the key vouches for it.
@@ -280,22 +285,69 @@ const char *bridge_grant_accept(const char *tok, size_t tok_len, const char *dev
     else if ((why = vouched(p, pl, kid, now_s, pub, &k, &until))) return why;
     if (crypto_ed25519_check(sig, pub, payload, pl) != 0) return "grant signature does not verify";
 
-    if (iat < 0 || exp <= iat || exp - iat > GRANT_MAX_TTL_S) return "grant lifetime must be 1 s to 24 h";
+    if (iat < 0 || exp <= iat || exp - iat > max_ttl) return "grant lifetime is out of range";
     if (iat > now_s + GRANT_SKEW_S) return "grant is dated in the future";
     if (exp <= now_s) return "grant has expired";
     if (!device_id || !devices_include(p, pl, device_id)) return "grant is for other machines";
+    out->payload = p; out->len = pl; out->key = k;
+    out->exp = (int64_t)(exp < until ? exp : until);
+    return NULL;
+}
+
+const char *bridge_grant_accept(const char *tok, size_t tok_len, const char *device_id, int64_t now_s) {
+    claims_t c;
+    const char *why = verify(tok, tok_len, 1, GRANT_MAX_TTL_S, device_id, now_s, &c);
+    if (why) return why;
 
     live_t *slot = &G.live[0];
     for (int i = 0; i < GRANT_MAX_LIVE; i++) {
         live_t *l = &G.live[i];
-        if (l->exp && strcmp(l->jti, jti) == 0) { slot = l; break; }     // resent: same slot
+        if (l->exp && strcmp(l->jti, c.jti) == 0) { slot = l; break; }     // resent: same slot
         if (l->exp <= now_s) l->exp = 0;
         if (l->exp < slot->exp) slot = l;                                // free, else soonest to expire
     }
-    snprintf(slot->jti, sizeof slot->jti, "%s", jti);
-    snprintf(slot->kid, sizeof slot->kid, "%s", k->kid);    // gone with that entry
-    slot->exp = (int64_t)(exp < until ? exp : until);
+    snprintf(slot->jti, sizeof slot->jti, "%s", c.jti);
+    snprintf(slot->kid, sizeof slot->kid, "%s", c.key->kid);    // gone with that entry
+    slot->exp = c.exp;
     return NULL;
+}
+
+// A signed command answers for the command only, so whatever else could change
+// what it does (cwd, an existing shell, outliving the step) is not allowed in
+// its frame. Listed is what may be there; a field added later is refused.
+static int order_field_ok(const char *k, size_t n) {
+    static const char *const OK[] = {
+        "type", "blockId", "cmdB64", "order", "timeoutMs", "output", "noInput", "timeZone",
+        "todoId", "agentSettingsId", "modelId", "groupTag", "projectId",
+        "frontendId", "frontendKind", "chatMessageId", "chatBlockId",
+    };
+    for (size_t i = 0; i < sizeof OK / sizeof *OK; i++)
+        if (strlen(OK[i]) == n && memcmp(OK[i], k, n) == 0) return 1;
+    return 0;
+}
+
+const char *bridge_order_check(const char *msg, size_t msg_len, const char *device_id, int64_t now_s) {
+    const char *tok, *b64, *k, *val; size_t tl, bl, kl, vl, pos = 0, x = 0; json_type_t t;
+    if (!json_get_str(msg, msg_len, "order", &tok, &tl)) return "";
+    if (!json_validate_doc(msg, msg_len)) return "malformed frame";
+    while (json_obj_iter(msg, msg_len, &pos, &k, &kl, &val, &vl, &t) == 1)
+        if (!order_field_ok(k, kl)) return "a signed command runs on its own: no session, cwd or background";
+
+    claims_t c; char typ[8], want[65], have[65];
+    const char *why = verify(tok, tl, 2, ORDER_MAX_TTL_S, device_id, now_s, &c);
+    if (why) return why;
+    if (!json_get_str_decoded(c.payload, c.len, "typ", typ, sizeof typ, &x) || strcmp(typ, "cmd") ||
+        !json_get_str_decoded(c.payload, c.len, "cmd", want, sizeof want, &x) || x != 64) return "not a signed command";
+
+    // The bytes `run` will execute: decoded the same way from the same field.
+    if (!json_get_str(msg, msg_len, "cmdB64", &b64, &bl)) return "no command";
+    uint8_t *cmd = malloc(bl + 4), h[64];
+    if (!cmd) return "out of memory";
+    size_t n = b64_decode(b64, bl, cmd, bl + 4);
+    sha_parts(h, "todoforai-cmd-v1", cmd, n, NULL, 0);
+    free(cmd);
+    for (int i = 0; i < 32; i++) snprintf(have + 2 * i, 3, "%02x", h[i]);
+    return n && !strcmp(want, have) ? NULL : "signed for another command";
 }
 
 int bridge_grant_live(int64_t now_s) {

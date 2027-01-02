@@ -90,7 +90,7 @@ int main(void) {
     feed(e, BLOCK_F); CHECK(last_has("GRANT_REQUIRED"), "and opens nothing");
 
     uint8_t h[64]; crypto_sha512(h, pub, 32);
-    char payload[400], a[600], b[128], frame[1000];
+    char payload[600], a[900], b[128], frame[1200];
     long long now = (long long)time(NULL);
     int n = snprintf(payload, sizeof payload,
         "{\"v\":1,\"jti\":\"grt_t\",\"kid\":\"key_%02x%02x%02x%02x%02x%02x\",\"devices\":[\"dev_me\"],\"iat\":%lld,\"exp\":%lld}",
@@ -103,6 +103,43 @@ int main(void) {
     feed(e, CALL_F);  CHECK(!last_has("trusted devices"), "function call passes the gate");
     sleep(3);
     feed(e, BLOCK_F); CHECK(last_has("GRANT_REQUIRED"), "refused again once the grant expired");
+
+    printf("signed command (no live grant)\n");
+    {
+        #define ECHO_B64 "ZWNobyBoaQ=="          // echo hi
+        char order[1200], f[1800]; uint8_t c[64]; char hex[65];
+        static const char MSG[] = "todoforai-cmd-v1\0echo hi";
+        crypto_sha512(c, (const uint8_t *)MSG, sizeof MSG - 1);
+        for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", c[i]);
+        #define MINT(ver, typ, dev, from, to) do { \
+            n = snprintf(payload, sizeof payload, "{\"v\":%d,\"typ\":\"%s\",\"jti\":\"o\",\"kid\":\"key_%02x%02x%02x%02x%02x%02x\",\"devices\":[\"%s\"],\"cmd\":\"%s\",\"iat\":%lld,\"exp\":%lld}", \
+                ver, typ, h[0], h[1], h[2], h[3], h[4], h[5], dev, hex, (long long)(from), (long long)(to)); \
+            crypto_ed25519_sign(sig, sk, (const uint8_t *)payload, (size_t)n); \
+            b64url((const uint8_t *)payload, (size_t)n, a, sizeof a); b64url(sig, 64, b, sizeof b); \
+            snprintf(order, sizeof order, "%s.%s", a, b); } while (0)
+        #define TRY(cmd, extra) (snprintf(f, sizeof f, "{\"type\":\"run\",\"blockId\":\"b9\",\"cmdB64\":\"" cmd "\"" extra ",\"order\":\"%s\"}", order), \
+            g_last[0] = '\0', grant_gate(e, "run", 3, f, strlen(f), "b9", 2))
+        long long t = (long long)time(NULL);
+        MINT(2, "cmd", "dev_me", t, t + 30 * 86400);
+        CHECK(TRY(ECHO_B64, "") == 1 && TRY(ECHO_B64, ",\"todoId\":\"t1\",\"timeoutMs\":45000,\"output\":\"raw\"") == 1, "the signed command passes, for 30 days");
+        CHECK(TRY("ZWNobyBobw==", "") == 0 && last_has("GRANT_REQUIRED"), "another command does not");
+        CHECK(TRY(ECHO_B64, ",\"cwd\":\"/tmp\"") == 0, "nor the same one in a chosen directory");
+        CHECK(TRY(ECHO_B64, ",\"sessionId\":\"00000000-0000-4000-8000-000000000000\"") == 0, "nor in an existing shell");
+        CHECK(TRY(ECHO_B64, ",\"background\":true") == 0 && TRY(ECHO_B64, ",\"detached\":true") == 0, "nor outliving its step");
+        CHECK(TRY(ECHO_B64, ",\"somethingNew\":1") == 0, "nor with a field nobody classified");
+        CHECK(grant_gate(e, "input", 5, f, strlen(f), NULL, 0) == 0, "it opens no other frame type");
+        snprintf(f, sizeof f, "{\"type\":\"grant\",\"grant\":\"%s\"}", order); feed(e, f);
+        CHECK(last_has("GRANT_INVALID"), "it is no grant");
+        feed(e, BLOCK_F); CHECK(last_has("GRANT_REQUIRED"), "and leaves the gate shut");
+        order[10] = order[10] == 'A' ? 'B' : 'A'; CHECK(TRY(ECHO_B64, "") == 0, "tampered");
+        MINT(2, "cmd", "dev_other", t, t + 600);          CHECK(TRY(ECHO_B64, "") == 0, "signed for another machine");
+        MINT(2, "cmd", "dev_me", t - 600, t - 1);         CHECK(TRY(ECHO_B64, "") == 0, "expired");
+        MINT(2, "cmd", "dev_me", t, t + 32 * 86400);      CHECK(TRY(ECHO_B64, "") == 0, "longer than 31 days");
+        MINT(2, "key", "dev_me", t, t + 600);             CHECK(TRY(ECHO_B64, "") == 0, "another signed statement");
+        MINT(1, "cmd", "dev_me", t, t + 600);             CHECK(TRY(ECHO_B64, "") == 0, "a v1 payload");
+        uint8_t was = sk[0]; sk[0] ^= 8; MINT(2, "cmd", "dev_me", t, t + 600); sk[0] = was;
+        CHECK(TRY(ECHO_B64, "") == 0, "signed by another key");
+    }
 
     printf("log\n");
     { char *a2[] = { "trust", "mode", "log" }; cmd_trust(3, a2); }

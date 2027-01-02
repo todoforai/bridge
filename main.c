@@ -2937,6 +2937,11 @@ static int grant_gate(edge_t *e, const char *type, size_t type_len, const char *
     int live = bridge_grant_live(now);               // also picks up a changed key file
     grant_mode_t mode = bridge_grant_mode();
     if (mode == GRANT_OFF || live) return 1;
+    if (type_len == 3 && memcmp(type, "run", 3) == 0) {     // a command signed ahead needs no live grant
+        const char *why = bridge_order_check(msg, msg_len, e->device_id, now);
+        if (!why) return 1;
+        if (*why) fprintf(stderr, "grant: signed command not accepted: %s\n", why);
+    }
     if (mode == GRANT_LOG) {
         static int64_t last; static unsigned held;
         if (now - last >= 10) {                       // data frames would flood the log
