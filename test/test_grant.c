@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <sys/stat.h>
 
@@ -306,19 +307,19 @@ int main(void) {
       bridge_grant_load();
       snprintf(keys_j, sizeof keys_j, "[{\"pub\":\"%s\",\"kind\":\"mobile\",\"label\":\"Phone 1\"}]", p1);
       mint_trust(tl, sizeof tl, sk, kid, 1, T, keys_j, NULL);
-      CHECK(bridge_trust_apply(tl, strlen(tl), T) != NULL, "refused when off (cannot bootstrap from wire)");
+      CHECK(bridge_trust_apply(tl, strlen(tl)) != NULL, "refused when off (cannot bootstrap from wire)");
       CHECK(bridge_grant_mode() == GRANT_OFF, "remains off after refused bootstrap");
 
       // 2. Pair Phone 1 locally in enforce mode
       write_keys("enforce", pub);
       bridge_grant_load();
-      CHECK(bridge_grant_mode() == GRANT_ENFORCE && bridge_grant_seq() == 0, "starts at seq 0 in enforce");
+      CHECK(bridge_grant_mode() == GRANT_ENFORCE, "starts in enforce");
 
       // 3. Refused if signed by unknown key or claiming phone kid with wrong key
       mint_trust(tl, sizeof tl, sk3, kid3, 1, T, keys_j, NULL);
-      CHECK(bridge_trust_apply(tl, strlen(tl), T) != NULL, "unknown signer refused");
+      CHECK(bridge_trust_apply(tl, strlen(tl)) != NULL, "unknown signer refused");
       mint_trust(tl, sizeof tl, sk3, kid, 1, T, keys_j, NULL);
-      CHECK(bridge_trust_apply(tl, strlen(tl), T) != NULL, "forged signature refused");
+      CHECK(bridge_trust_apply(tl, strlen(tl)) != NULL, "forged signature refused");
 
       // 4. Web key in file cannot sign trust list (mobile only)
       { FILE *f = fopen(keyfile, "w");
@@ -326,96 +327,81 @@ int main(void) {
         fclose(f);
         bridge_grant_load();
         mint_trust(tl, sizeof tl, sk2, kid2, 1, T, keys_j, NULL);
-        CHECK(bridge_trust_apply(tl, strlen(tl), T) != NULL, "non-mobile key cannot sign trust list");
+        CHECK(bridge_trust_apply(tl, strlen(tl)) != NULL, "non-mobile key cannot sign trust list");
       }
 
       // Restore Phone 1 in enforce mode
       write_keys("enforce", pub);
       bridge_grant_load();
 
-      // 5. Phone 1 adds Phone 3 (second mobile) + Desktop 4 via seq=1
-      snprintf(keys_j, sizeof keys_j,
-               "[{\"pub\":\"%s\",\"kind\":\"mobile\",\"label\":\"Phone 1\"},"
-               "{\"pub\":\"%s\",\"kind\":\"mobile\",\"label\":\"Phone 2\"},"
-               "{\"pub\":\"%s\",\"kind\":\"desktop\",\"label\":\"Mac\"}]", p1, p3, p4);
-      mint_trust(tl, sizeof tl, sk, kid, 1, T + 2, keys_j, NULL);
-      CHECK(bridge_trust_apply(tl, strlen(tl), T + 2) == NULL, "valid trust list seq=1 accepted");
-      CHECK(bridge_grant_seq() == 1, "seq updated to 1");
-      CHECK(bridge_grant_mode() == GRANT_ENFORCE, "enforce mode preserved");
-
-      // Persists across reload
+      // 5. Adds keys, keeps the local ones
+      CHECK(bridge_grant_trust(pub4, "desktop", "local") == NULL, "a key trusted locally");
+      snprintf(keys_j, sizeof keys_j, "[{\"pub\":\"%s\",\"kind\":\"mobile\",\"label\":\"Phone 2\"}]", p3);
+      mint_trust(tl, sizeof tl, sk, kid, 5000, T, keys_j, NULL);
+      CHECK(bridge_trust_apply(tl, strlen(tl)) == NULL, "first list applies at any seq");
+      CHECK(bridge_grant_mode() == GRANT_ENFORCE, "mode kept");
       bridge_grant_load();
-      CHECK(bridge_grant_seq() == 1 && bridge_grant_mode() == GRANT_ENFORCE, "seq and mode survive reload");
+      mint(g, sizeof g, sk4, kid4, "g_l", "[\"dev_me\"]", T, T + 600, 1);
+      CHECK(ACCEPT(g, T) == NULL, "the local key stays");
+      mint(g, sizeof g, sk3, kid3, "g_p2", "[\"dev_me\"]", T, T + 600, 1);
+      CHECK(ACCEPT(g, T) == NULL, "the added phone can grant");
+      CHECK(bridge_trust_apply(tl, strlen(tl)) == NULL, "resent: nothing new");
 
-      // Same seq is idempotent no-op (reconnect)
-      CHECK(bridge_trust_apply(tl, strlen(tl), T + 3) == NULL, "same seq is idempotent no-op");
-
-      // Phone 2 (added by seq=1) can now sign grants AND sign seq=2
-      mint(g, sizeof g, sk3, kid3, "g_p2", "[\"dev_me\"]", T + 4, T + 600, 1);
-      CHECK(ACCEPT(g, T + 4) == NULL && bridge_grant_live(T + 4), "second phone added via trust list can grant");
-
-      // Browser (pub2) with Phone 1's cert gets a live grant
-      mint_cert(cert, sizeof cert, sk, kid, pub2, "key", T + 4, T + 3600);
-      mint_with(g, sizeof g, sk2, kid2, cert, T + 5);
-      CHECK(ACCEPT(g, T + 5) == NULL, "vouched browser grant accepted before revocation");
-
-      // 6. Phone 2 signs seq=2 revoking Browser (kid2) and removing Phone 1
-      snprintf(keys_j, sizeof keys_j, "[{\"pub\":\"%s\",\"kind\":\"mobile\",\"label\":\"Phone 2\"}]", p3);
+      // 6. Every phone counts for itself; revocations add up
+      mint_cert(cert, sizeof cert, sk, kid, pub2, "key", T, T + 3600);
+      mint_with(g, sizeof g, sk2, kid2, cert, T);
+      CHECK(ACCEPT(g, T) == NULL, "vouched browser accepted before");
       snprintf(rev_j, sizeof rev_j, "[\"%s\"]", kid2);
-      mint_trust(tl, sizeof tl, sk3, kid3, 2, T + 6, keys_j, rev_j);
-      CHECK(bridge_trust_apply(tl, strlen(tl), T + 6) == NULL, "Phone 2 signs seq=2 removing Phone 1 and revoking browser");
-      CHECK(bridge_grant_seq() == 2, "seq updated to 2");
+      mint_trust(tl, sizeof tl, sk3, kid3, 1, T, "[]", rev_j);
+      CHECK(bridge_trust_apply(tl, strlen(tl)) == NULL, "phone 2's first list applies below phone 1's seq");
+      mint_with(g, sizeof g, sk2, kid2, cert, T + 1);
+      CHECK(ACCEPT(g, T + 1) != NULL, "revoked browser refused with a valid cert");
+      snprintf(keys_j, sizeof keys_j, "[{\"pub\":\"%s\",\"kind\":\"web\",\"label\":\"b\"}]", p2);
+      mint_trust(tl, sizeof tl, sk, kid, 5001, T, keys_j, NULL);
+      CHECK(bridge_trust_apply(tl, strlen(tl)) == NULL && ACCEPT(g, T + 1) != NULL, "another phone's later list does not undo it");
+      CHECK(bridge_grant_trust(pub2, "web", "Revoked") != NULL, "nor does trusting it again");
 
-      // Browser grant is refused now even with valid cert if Phone 2 vouches for it!
-      mint_cert(cert, sizeof cert, sk3, kid3, pub2, "key", T + 6, T + 3600);
-      mint_with(g, sizeof g, sk2, kid2, cert, T + 7);
-      CHECK(ACCEPT(g, T + 7) != NULL, "revoked browser refused even with fresh cert");
+      // 7. A phone ahead of this machine: its grants wait for the list
+      char pay[600], pa[900], pb[100]; uint8_t sg[64];
+      #define LAG(sk_, kid_, trust_) do { \
+          int pn = snprintf(pay, sizeof pay, "{\"v\":1,\"jti\":\"lag\",\"kid\":\"%s\",\"devices\":[\"dev_me\"],\"trust\":%s,\"iat\":%lld,\"exp\":%lld}", kid_, trust_, T, T + 600); \
+          crypto_ed25519_sign(sg, sk_, (const uint8_t *)pay, (size_t)pn); \
+          b64url((const uint8_t *)pay, (size_t)pn, pa, sizeof pa); b64url(sg, 64, pb, sizeof pb); \
+          snprintf(g, sizeof g, "%s.%s", pa, pb); } while (0)
+      LAG(sk3, kid3, "1"); CHECK(ACCEPT(g, T) == NULL, "grant naming the applied list accepted");
+      LAG(sk3, kid3, "2"); CHECK(ACCEPT(g, T) != NULL, "grant naming a list that was held back refused");
+      LAG(sk3, kid3, "\"x\""); CHECK(ACCEPT(g, T) != NULL, "bad \"trust\" refused");
 
-      // Older seq=1 silently ignored without changing state (multi-signer chain reconnect)
-      snprintf(keys_j, sizeof keys_j, "[{\"pub\":\"%s\",\"kind\":\"mobile\",\"label\":\"Phone 2\"}]", p3);
-      mint_trust(tl, sizeof tl, sk3, kid3, 1, T + 8, keys_j, NULL);
-      CHECK(bridge_trust_apply(tl, strlen(tl), T + 8) == NULL && bridge_grant_seq() == 2, "older seq=1 ignored without rollback");
+      // 8. Revoking ends live grants at once, also of a key trusted locally
+      snprintf(rev_j, sizeof rev_j, "[\"%s\",\"%s\"]", kid4, kid);
+      bridge_grant_live(T + 2000);
+      mint(g, sizeof g, sk4, kid4, "g_d", "[\"dev_me\"]", T + 2000, T + 2600, 1);
+      CHECK(ACCEPT(g, T + 2000) == NULL && bridge_grant_live(T + 2000), "live before");
+      mint_trust(tl, sizeof tl, sk3, kid3, 2, T + 2000, "[]", rev_j);
+      CHECK(bridge_trust_apply(tl, strlen(tl)) == NULL && !bridge_grant_live(T + 2000), "gone with the revocation");
+      mint_trust(tl, sizeof tl, sk, kid, 5002, T + 2000, "[]", NULL);
+      CHECK(bridge_trust_apply(tl, strlen(tl)) != NULL, "a revoked phone signs no more lists");
 
-      // Same seq=2 with DIFFERENT payload refused (B4)
-      snprintf(keys_j, sizeof keys_j, "[{\"pub\":\"%s\",\"kind\":\"mobile\",\"label\":\"Phone 2 altered\"}]", p3);
-      mint_trust(tl, sizeof tl, sk3, kid3, 2, T + 8, keys_j, NULL);
-      CHECK(bridge_trust_apply(tl, strlen(tl), T + 8) != NULL, "same seq with different payload refused");
+      // 9. All or nothing
+      snprintf(rev_j, sizeof rev_j, "[\"key_000000000001\",\"%s\"]", kid3);
+      mint_trust(tl, sizeof tl, sk3, kid3, 3, T + 2001, "[]", rev_j);
+      CHECK(bridge_trust_apply(tl, strlen(tl)) != NULL, "a phone cannot revoke itself");
+      mint_trust(tl, sizeof tl, sk3, kid3, 3, T + 2001, "[{\"pub\":\"x\"}]", "[\"key_000000000001\"]");
+      CHECK(bridge_trust_apply(tl, strlen(tl)) != NULL, "bad key entry refused");
+      { FILE *f = fopen(keyfile, "r"); char fb[4096]; size_t fn = fread(fb, 1, sizeof fb - 1, f); fb[fn] = 0; fclose(f);
+        CHECK(!strstr(fb, "key_000000000001"), "a refused list changes nothing"); }
+      LAG(sk3, kid3, "2"); CHECK(ACCEPT(g, T + 1) == NULL, "and the phone still works");
 
-      // Huge seq jump refused (B3)
-      mint_trust(tl, sizeof tl, sk3, kid3, 2 + TRUST_MAX_SEQ_JUMP + 1, T + 8, keys_j, NULL);
-      CHECK(bridge_trust_apply(tl, strlen(tl), T + 8) != NULL, "excessive seq jump refused");
-
-      // Re-pairing a revoked key refused (C1)
-      CHECK(bridge_grant_trust(pub2, "web", "Revoked") != NULL, "re-pairing revoked key refused");
-
-      // 7. Live grant eviction on revocation of a vouched key
-      // Give Desktop 4 a cert from Phone 2, make it live (evict other live grants by advancing time)
-      mint_cert(cert, sizeof cert, sk3, kid3, pub4, "key", T + 1000, T + 5000);
-      mint_with(g, sizeof g, sk4, kid4, cert, T + 1000);
-      CHECK(ACCEPT(g, T + 1000) == NULL && bridge_grant_live(T + 1000), "vouched grant live before revocation");
-      snprintf(rev_j, sizeof rev_j, "[\"%s\",\"%s\"]", kid2, kid4);
-      mint_trust(tl, sizeof tl, sk3, kid3, 3, T + 1001, keys_j, rev_j);
-      CHECK(bridge_trust_apply(tl, strlen(tl), T + 1001) == NULL, "seq=3 revoking live vouched key accepted");
-      CHECK(!bridge_grant_live(T + 1001), "live vouched grant evicted immediately on revocation");
-
-      // 8. Anti-lockout: refusing empty keys or revoking all mobile keys
-      mint_trust(tl, sizeof tl, sk3, kid3, 4, T + 1002, "[]", NULL);
-      CHECK(bridge_trust_apply(tl, strlen(tl), T + 1002) != NULL, "empty keys refused");
-      snprintf(rev_j, sizeof rev_j, "[\"%s\"]", kid3);
-      mint_trust(tl, sizeof tl, sk3, kid3, 4, T + 1002, keys_j, rev_j);
-      CHECK(bridge_trust_apply(tl, strlen(tl), T + 1002) != NULL, "revoking last mobile key refused");
-
-      // A4: local mode change within the same second is preserved when trust_list applies
-      { char *m_log[] = { "trust", "mode", "log" }; cmd_trust(3, m_log); }
-      // Simulate daemon having cached log at T+1005, then CLI switches to enforce at T+1005
-      bridge_grant_live(T + 1005);
-      { char *m_enf[] = { "trust", "mode", "enforce" }; cmd_trust(3, m_enf); }
-      snprintf(keys_j, sizeof keys_j, "[{\"pub\":\"%s\",\"kind\":\"mobile\",\"label\":\"Phone 2\"}]", p3);
-      mint_trust(tl, sizeof tl, sk3, kid3, 4, T + 1005, keys_j, rev_j);
-      // Wait: rev_j above had kid3, restore empty rev
-      mint_trust(tl, sizeof tl, sk3, kid3, 4, T + 1005, keys_j, NULL);
-      CHECK(bridge_trust_apply(tl, strlen(tl), T + 1005) == NULL && bridge_grant_mode() == GRANT_ENFORCE,
-            "same-second local mode enforce survives trust_list apply");
+      // 10. CLI and daemon writing at once lose nothing
+      if (fork() == 0) { freopen("/dev/null", "w", stdout);
+          for (int i = 0; i < 20; i++) { uint8_t pk[32]; memset(pk, 100 + i, 32); if (bridge_grant_trust(pk, "cli", "c")) _exit(1); } _exit(0); }
+      int bad = 0;
+      for (int i = 0; i < 20; i++) { snprintf(rev_j, sizeof rev_j, "[\"key_0000000001%02d\"]", i);
+          mint_trust(tl, sizeof tl, sk3, kid3, 10 + i, T + 2002, "[]", rev_j); bad += bridge_trust_apply(tl, strlen(tl)) != NULL; }
+      int st = 1; wait(&st); bridge_grant_load();
+      { FILE *f = fopen(keyfile, "r"); char fb[16384]; size_t fn = fread(fb, 1, sizeof fb - 1, f); fb[fn] = 0; fclose(f);
+        int c = 0, v = 0; for (char *q = fb; (q = strstr(q, "\"cli\"")); q++) c++; for (char *q = fb; (q = strstr(q, "key_0000000001")); q++) v++;
+        CHECK(!st && !bad && c == 20 && v == 20, "daemon and CLI writing at once lose nothing"); }
     }
 
     printf("%s\n", fails ? "FAILED" : "all ok");

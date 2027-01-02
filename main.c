@@ -3016,8 +3016,8 @@ static int handle_command(edge_t *e, const char *msg, size_t msg_len) {
     if (IS("trust_list")) {
         const char *t = NULL; size_t t_len = 0;
         json_get_str(msg, msg_len, "trustList", &t, &t_len);
-        const char *why = bridge_trust_apply(t, t_len, (int64_t)time(NULL));
-        if (why) return send_error(e, NULL, 0, NULL, 0, "TRUST_INVALID", why);
+        const char *why = bridge_trust_apply(t, t_len);
+        if (why && bridge_grant_mode() != GRANT_OFF) return send_error(e, NULL, 0, NULL, 0, "TRUST_INVALID", why);
         return 0;
     }
     if (!grant_gate(e, type, type_len, msg, msg_len, has_bid ? bid : NULL, bid_len)) return 0;

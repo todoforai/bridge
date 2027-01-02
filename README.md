@@ -358,6 +358,11 @@ todoforai-bridge trust remove key_…     # running bridge follows within 1 s
 - Further devices (browser, desktop app, second phone) need nothing here: a
   trusted phone signs a `cert` for their key (at most 90 days) and their
   grants carry it. Removing the phone ends them too.
+- Trust list: a trusted phone adds phones it approved and revokes keys on all
+  machines at once (`{"type":"trust_list"}`, resent at every connect). It never
+  removes what you trusted locally, and the phone's grants are refused until its
+  latest list has arrived. If a stolen phone revoked your own: delete the key
+  file on the machine and run `trust pair` again.
 - Gated: every backend frame except the protocol itself, stop/list of
   running work and replies to local requests (list in `grant.c`). Refused
   with `GRANT_REQUIRED` in enforce mode; reported on stderr in log mode.

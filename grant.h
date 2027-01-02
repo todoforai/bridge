@@ -7,8 +7,7 @@
 // lives on the user's own device (phone, browser, desktop, CLI) and whose
 // public half is in trusted-keys.json here. Initial trust is established only by a local
 // actor (`trust pair`/`trust add`, IT via /etc), never by the wire. Once a
-// mobile key is trusted, phone-signed `trust_list` frames may update keys and
-// revocations with monotonic `seq` anti-rollback (never on /etc or when off).
+// mobile key is trusted, that phone may send trust lists ("Trust lists" below).
 //
 // Wire: ← {"type":"grant","grant":"<token>"}, sent once per grant (again
 // after a reconnect is harmless). token = b64url(payload) "." b64url(sig64),
@@ -25,6 +24,21 @@
 // while one is unexpired. Work already started is not cut off at expiry.
 // Grants are not attached to frames: the bridge cannot tie a grant to a
 // command's content, so a per-frame copy would add bytes and no safety.
+//
+// Trust lists: a phone trusted here adds phones it approved itself and revokes
+// keys, on all machines at once, also those offline now (the backend keeps the
+// list and sends it at every connect). Wire: ← {"type":"trust_list",
+// "trustList":"<token>"}, payload:
+//   {"v":1,"typ":"trust","kid","seq":N,"iat","keys":[{pub,kind,label}],"revoked":[kid…]}
+// It only adds to what is here: keys trusted locally stay, a revocation is never
+// undone by a list. `seq` counts each phone's own lists, so phones need not agree
+// on a number. The phone's later grants carry "trust":N, and a machine that has
+// not seen list N refuses them: a backend that holds a revocation back, or
+// replays an old list to a new machine, makes the phone's own work fail visibly.
+// What that cannot stop: the holder of a stolen key together with a breached
+// backend that hides the list; for a vouched key that ends with its cert.
+// Never applied when off, unusable or under /etc. Recovery, should a stolen
+// phone have revoked the good ones: delete the file here and `trust pair` again.
 //
 // Signed commands: work set ahead (a tfa-wait watch check) runs when no grant
 // may be live. Its command is known beforehand, so it is signed itself and the
@@ -74,7 +88,6 @@
 #define CERT_MAX_TTL_S     (90 * 24 * 3600)
 #define GRANT_MAX_REVOKED  64
 #define TRUST_MAX_TOKEN    16384
-#define TRUST_MAX_SEQ_JUMP 1000
 
 typedef enum { GRANT_OFF = 0, GRANT_LOG, GRANT_ENFORCE } grant_mode_t;
 
@@ -85,7 +98,6 @@ void         bridge_grant_load(void);
 grant_mode_t bridge_grant_mode(void);
 const char  *bridge_grant_err(void);      // "" when the file is fine
 const char  *bridge_grant_path(void);     // "" when off
-int64_t      bridge_grant_seq(void);      // 0 before any signed trust list
 
 // 1 unless the type is on the short exempt list (grant.c): unknown = gated.
 int bridge_grant_gated(const char *type, size_t type_len);
@@ -94,11 +106,9 @@ int bridge_grant_gated(const char *type, size_t type_len);
 // NULL = accepted; otherwise why not (static string).
 const char *bridge_grant_accept(const char *tok, size_t tok_len, const char *device_id, int64_t now_s);
 
-// Verify and apply a phone-signed trust list (keys + revoked + monotonic seq).
-// Must be signed by a mobile key already trusted here; never bootstraps trust
-// when off, broken, or /etc-managed. Preserves current mode (log/enforce).
-// NULL = accepted (or already at same seq); otherwise why not (static string).
-const char *bridge_trust_apply(const char *tok, size_t tok_len, int64_t now_s);
+// Verify and apply a trust list ("Trust lists" above). NULL = applied, or
+// nothing new in it; otherwise why not (static string), with nothing changed.
+const char *bridge_trust_apply(const char *tok, size_t tok_len);
 
 // 1 while some accepted grant is unexpired and its key still trusted.
 // Re-reads the key file at most once a second.
