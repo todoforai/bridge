@@ -233,7 +233,7 @@ int main(void) {
     shell_relay_init(&R, fake_send, fake_busy, fake_ready, NULL);
     assert(R.port);
     char env[512];
-    snprintf(env, sizeof env, "env -u TODOFORAI_MESSAGE_ID -u TODOFORAI_MODEL_ID -u TODOFORAI_AGENT_SETTINGS_ID -u TODOFORAI_PROJECT_ID -u TODOFORAI_FRONTEND_ID TODOFORAI_BRIDGE_PORT=%u TODOFORAI_API_TOKEN=dst_x TODOFORAI_TODO_ID=T1 TODOFORAI_BLOCK_ID=B1 ", R.port);
+    snprintf(env, sizeof env, "env -u TODOFORAI_MESSAGE_ID -u TODOFORAI_MODEL_ID -u TODOFORAI_AGENT_SETTINGS_ID -u TODOFORAI_PROJECT_ID -u TODOFORAI_FRONTEND_ID -u TODOFORAI_TIMEZONE TODOFORAI_BRIDGE_PORT=%u TODOFORAI_API_TOKEN=dst_x TODOFORAI_TODO_ID=T1 TODOFORAI_BLOCK_ID=B1 ", R.port);
     char cmd[2048];
     static char out[1 << 20], dec[24 << 20];
     assert(system("mkdir -p build/sr && cd build/sr && ln -sf ../todoforai-bridge tfa-cat && ln -sf ../todoforai-bridge tfa-skill && ln -sf ../todoforai-bridge tfa-acp"
@@ -557,6 +557,20 @@ int main(void) {
     assert(strstr(dec, "{\"argv\":[\"-n\",\"3\",\"a \\\"b\\\"\"],\"cwd\":\"") && strstr(dec, "/build/sr\",\"projectId\":\"P1\",\"frontendId\":\"F1\",\"agentSettingsId\":\"A1\",\"modelId\":\"M1\",\"stdoutTty\":false,\"inputs\":[]}\n"));
     { char want[64]; snprintf(want, sizeof want, "\"size\":%zu", dn); assert(strstr(frames, want)); }
     printf("ok 19 cli round trip\n");
+
+    // tfa-wait: the user's zone goes up, and a check set here carries this machine's signature (grant.h). A feed URL does not.
+    assert(system("cd build/sr && ln -sf ../todoforai-bridge tfa-wait && rm -rf home && mkdir -p home/.config/todoforai"
+                  " && printf '{\"mode\":\"log\",\"keys\":[]}' > home/.config/todoforai/trusted-keys.json") == 0);
+    for (int feed = 0; feed < 2; feed++) {
+        reset(); cli_answer("{\"code\":0,\"out\":0,\"err\":0}", "");
+        snprintf(cmd, sizeof cmd, "cd build/sr && %s HOME=$PWD/home XDG_CONFIG_HOME= TODOFORAI_TIMEZONE=Europe/Budapest TODOFORAI_DEVICE_ID=dev_me ./tfa-wait w --watch x --watch '%s' msg; echo rc=$?", env, feed ? "HTTPS://x.test/feed" : " echo hi ");
+        run(cmd, 0, out, sizeof out);
+        assert(!strcmp(out, "rc=0\n") && strstr(frames, "\"name\":\"tfa-wait\""));
+        dn = decoded(dec, sizeof dec); dec[dn] = 0;
+        assert(strstr(dec, "\"timeZone\":\"Europe/Budapest\""));
+        assert((strstr(dec, "\"order\":\"eyJ") == NULL) == feed);
+    }
+    printf("ok 19b tfa-wait check signed here\n");
 
     // 20. cli: stdin is read only when the backend asks, then the command is asked again with it.
     reset(); cli_answer("{\"need\":\"stdin\"}", ""); cli_answer("{\"code\":0,\"out\":6,\"err\":0}", "asked\n");

@@ -18,6 +18,7 @@
 #include "json.h"
 #include "policy.h"                       // bridge_config_dir
 #include "ed25519/monocypher-ed25519.h"
+#include "noise.h"                        // noise_random
 
 #define FILE_MAX (64 * 1024)
 #define FILE_NAME "trusted-keys.json"
@@ -188,6 +189,75 @@ static void reload(int64_t now_s) {
     bridge_grant_load();
 }
 
+// ── the machine's own key (grant.h, "The machine's own word") ──────────────
+
+// Its secret and public half. `create`: make it when there is none. 0 = none:
+// the gate is off, the key file is IT's or unusable, or the key cannot be read.
+static int self_key(uint8_t sk[64], uint8_t pub[32], int create) {
+    char user[1024], path[1024], hex[80];
+    uint8_t seed[32];
+    if (G.mode == GRANT_OFF || G.err[0] || user_path(user, sizeof user) != 0 || strcmp(user, G.path)) return 0;
+    snprintf(path, sizeof path, "%.*s/check-key", (int)(strlen(user) - strlen("/" FILE_NAME)), user);
+    int n = read_file(path, hex, sizeof hex);
+    if (n == -2 && create) {
+        if (noise_random(seed, sizeof seed) != 0) return 0;
+#ifdef _WIN32
+        FILE *f = fopen(path, "wbx");
+#else
+        int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);   // O_EXCL: two shims at once keep one key
+        FILE *f = fd >= 0 ? fdopen(fd, "w") : NULL;
+#endif
+        if (f) {
+            for (int i = 0; i < 32; i++) fprintf(f, "%02x", seed[i]);
+            if (fclose(f) != 0) remove(path);
+        }
+        n = read_file(path, hex, sizeof hex);
+    }
+    if (n < 64) return 0;
+    for (int i = 0; i < 32; i++) {
+        unsigned b;
+        if (sscanf(hex + 2 * i, "%2x", &b) != 1) return 0;
+        seed[i] = (uint8_t)b;
+    }
+    crypto_ed25519_key_pair(sk, pub, seed);
+    return 1;
+}
+
+int bridge_check_wrap(const char *cmd, char *out, size_t cap) {
+    uint8_t h[64];
+    crypto_sha512(h, (const uint8_t *)cmd, strlen(cmd));
+    int n = snprintf(out, cap, "o=$(mktemp); e=$(mktemp); (\n%s\n) <\"/dev/null\" >\"$o\" 2>\"$e\"; rc=$?; cat \"$o\"; echo; "
+                     "echo __TFA_WATCH_%02x%02x%02x%02x%02x%02x%02x%02x__; tail -c 1500 \"$e\"; rm -f \"$o\" \"$e\"; exit $rc",
+                     cmd, h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+    return n < 0 || (size_t)n >= cap ? -1 : n;
+}
+
+const char *bridge_check_sign(const char *cmd, const char *device_id, int64_t now_s, char *out, size_t cap) {
+    static char text[GRANT_MAX_TOKEN * 16];
+    uint8_t sk[64], pub[32], h[64], sig[64], rnd[8];
+    char kid[24], hex[65], payload[512], a[720], b[96], dev[200];
+    size_t u = 0;
+    bridge_grant_load();
+    if (!device_id || json_emit_str(dev, sizeof dev, &u, device_id, -1) < 0) return "no machine id";
+    int tn = bridge_check_wrap(cmd, text, sizeof text);
+    if (tn < 0) return "check too long to sign";
+    if (!self_key(sk, pub, 1)) return "this machine signs no checks of its own";
+    if (noise_random(rnd, sizeof rnd) != 0) { crypto_wipe(sk, sizeof sk); return "no randomness"; }
+    key_ident(pub, kid);
+    sha_parts(h, "todoforai-cmd-v1", text, (size_t)tn, NULL, 0);
+    for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
+    int n = snprintf(payload, sizeof payload,
+                     "{\"v\":2,\"typ\":\"cmd\",\"jti\":\"ord_%02x%02x%02x%02x%02x%02x%02x%02x\",\"kid\":\"%s\",\"devices\":[%.*s],\"cmd\":\"%s\",\"iat\":%lld,\"exp\":%lld}",
+                     rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7], kid, (int)u, dev, hex,
+                     (long long)now_s, (long long)now_s + ORDER_SELF_TTL_S);
+    if (n < 0 || (size_t)n >= sizeof payload) { crypto_wipe(sk, sizeof sk); return "machine id too long"; }
+    crypto_ed25519_sign(sig, sk, (const uint8_t *)payload, (size_t)n);
+    crypto_wipe(sk, sizeof sk);
+    b64url_encode((const uint8_t *)payload, (size_t)n, a, sizeof a);
+    b64url_encode(sig, 64, b, sizeof b);
+    return snprintf(out, cap, "%s.%s", a, b) < (int)cap ? NULL : "token does not fit";
+}
+
 // ── grants ─────────────────────────────────────────────────────────────────
 
 // Default is gated, so a frame type added later needs a grant until someone
@@ -280,9 +350,12 @@ static const char *verify(const char *tok, size_t tok_len, int version, int64_t 
     // Signature first: nothing below is believed until the key vouches for it.
     // `k`: the entry of the key file this rests on, the signer's own or its phone's.
     const gkey_t *k = find_key(kid);
-    uint8_t pub[32];
+    uint8_t pub[32], sk[64];
+    char own[24] = "";
+    int self = !k && version == 2 && self_key(sk, pub, 0);   // a signed command only: its own key opens no grant
+    if (self) { crypto_wipe(sk, sizeof sk); key_ident(pub, own); self = !strcmp(own, kid); }
     if (k) memcpy(pub, k->pub, 32);
-    else if ((why = vouched(p, pl, kid, now_s, pub, &k, &until))) return why;
+    else if (!self && (why = vouched(p, pl, kid, now_s, pub, &k, &until))) return why;
     if (crypto_ed25519_check(sig, pub, payload, pl) != 0) return "grant signature does not verify";
 
     if (iat < 0 || exp <= iat || exp - iat > max_ttl) return "grant lifetime is out of range";

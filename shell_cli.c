@@ -10,6 +10,9 @@
 #include "shell_relay.h"
 #include "json.h"
 #include "webfetch.h"
+#include "grant.h"      // bridge_check_sign
+#include <time.h>
+#include <strings.h>
 
 #include <dirent.h>
 #include <errno.h>
@@ -1152,7 +1155,7 @@ int cli_output(int fd, const char *text, size_t n) {
 
 const char *const BRIDGE_CLI_NAMES[] = { "tfa-search", "tfa-question", "tfa-show", "tfa-settings", "tfa-memory", "tfa-files", "tfa-surface",
     "tfa-imagegen", "tfa-videogen", "tfa-music", "tfa-stt", "tfa-tts", "tfa-sfx", "tfa-speech", "tfa-treg", "tfa-device", "tfa-classify",
-    "tfa-summary", "tfa-explore", "tfa-review", "tfa-handoff", "tfa-webfetch", NULL };
+    "tfa-summary", "tfa-explore", "tfa-review", "tfa-handoff", "tfa-webfetch", "tfa-wait", NULL };
 
 int bridge_cli_builtin(const char *name) {
     for (int i = 0; BRIDGE_CLI_NAMES[i]; i++) if (strcmp(name, BRIDGE_CLI_NAMES[i]) == 0) return 1;
@@ -1248,8 +1251,9 @@ static int cli_read_input(cli_input_t *in, const char *need, const char *path, c
     return 0;
 }
 
-// {"argv":[…],"cwd":…,"projectId":…,"frontendId":…,"agentSettingsId":…,"stdoutTty":…,"inputs":[…]}\n → line. -1: too long.
-static int cli_request_line(char *line, size_t cap, size_t *u, int argc, char **argv, const cli_input_t *in, int nin) {
+// {"argv":[…],"cwd":…,"projectId":…,"frontendId":…,"agentSettingsId":…,"modelId":…,"timeZone":…,"order":…,"stdoutTty":…,"inputs":[…]}\n → line. -1: too long.
+// `order`: this machine's signature for the check the command sets (tfa-wait --watch), or NULL.
+static int cli_request_line(char *line, size_t cap, size_t *u, int argc, char **argv, const cli_input_t *in, int nin, const char *order) {
     int bad = json_emit_raw(line, cap, u, "{\"argv\":[", 9) < 0;
     for (int i = 0; i < argc && !bad; i++)
         bad = (i && json_emit_raw(line, cap, u, ",", 1) < 0) || json_emit_str(line, cap, u, argv[i], -1) < 0;
@@ -1269,6 +1273,9 @@ static int cli_request_line(char *line, size_t cap, size_t *u, int argc, char **
     if (!bad && ag && *ag) bad = json_emit_raw(line, cap, u, ",\"agentSettingsId\":", 19) < 0 || json_emit_str(line, cap, u, ag, -1) < 0;
     const char *mid = getenv("TODOFORAI_MODEL_ID");   // this turn's running model: tfa-review picks another vendor
     if (!bad && mid && *mid) bad = json_emit_raw(line, cap, u, ",\"modelId\":", 11) < 0 || json_emit_str(line, cap, u, mid, -1) < 0;
+    const char *tz = getenv("TODOFORAI_TIMEZONE");   // the user's zone: tfa-wait's clock times
+    if (!bad && tz && *tz) bad = json_emit_raw(line, cap, u, ",\"timeZone\":", 12) < 0 || json_emit_str(line, cap, u, tz, -1) < 0;
+    if (!bad && order) bad = json_emit_raw(line, cap, u, ",\"order\":", 9) < 0 || json_emit_str(line, cap, u, order, -1) < 0;
     if (!bad) bad = stdout_is_tty() ? json_emit_raw(line, cap, u, ",\"stdoutTty\":true", 17) < 0 : json_emit_raw(line, cap, u, ",\"stdoutTty\":false", 18) < 0;
     if (!bad) bad = json_emit_raw(line, cap, u, ",\"inputs\":[", 11) < 0;
     for (int i = 0; i < nin && !bad; i++) {
@@ -1322,6 +1329,27 @@ static char *cli_round(const char *name, const char *line, size_t ln, const cli_
     return buf;
 }
 
+// A check set from this shell runs on this machine: sign it here (grant.h, "The
+// machine's own word"). A URL is a feed the server fetches itself. No token is
+// no error: the check then waits for the owner's phone.
+static const char *wait_order(int argc, char **argv) {
+    static char tok[GRANT_MAX_TOKEN];
+    const char *cmd = NULL;
+    for (int i = 1; i < argc && strcmp(argv[i], "--"); i++) {
+        if (!strcmp(argv[i], "--watch")) cmd = ++i < argc ? argv[i] : NULL;   // the last one counts, as the server reads it
+        else if (!strncmp(argv[i], "--watch=", 8)) cmd = argv[i] + 8;
+    }
+    // Signed as the server keeps it: without the whitespace around it (shellCli/wait.ts trims the same).
+    static char trimmed[GRANT_MAX_TOKEN * 16];
+    static const char WS[] = " \t\r\n\v\f";
+    if (cmd) cmd += strspn(cmd, WS);
+    size_t n = cmd ? strlen(cmd) : 0;
+    while (n && strchr(WS, cmd[n - 1])) n--;
+    if (!n || n >= sizeof trimmed || !strncasecmp(cmd, "http://", 7) || !strncasecmp(cmd, "https://", 8)) return NULL;
+    memcpy(trimmed, cmd, n); trimmed[n] = '\0';
+    return bridge_check_sign(trimmed, getenv("TODOFORAI_DEVICE_ID"), (int64_t)time(NULL), tok, sizeof tok) ? NULL : tok;
+}
+
 static int cli_run(const char *name, int argc, char **argv, const char *input, size_t size) {
     stdio_binary();
     static cli_input_t in[CLI_MAX_INPUTS];
@@ -1329,9 +1357,10 @@ static int cli_run(const char *name, int argc, char **argv, const char *input, s
     char *line = malloc(CLI_MAX_HEAD), *res = NULL;
     int nin = 0, rc = 1;
     if (!line) { fprintf(stderr, "%s: out of memory\n", name); return 1; }
+    const char *order = strcmp(name, "tfa-wait") ? NULL : wait_order(argc, argv);
     for (;;) {
         size_t ln = 0, rn = 0;
-        if (cli_request_line(line, CLI_MAX_HEAD, &ln, argc - 1, argv + 1, in, nin) < 0) { snprintf(err, sizeof err, "arguments too long (pass long text on stdin or as a file)"); break; }
+        if (cli_request_line(line, CLI_MAX_HEAD, &ln, argc - 1, argv + 1, in, nin, order) < 0) { snprintf(err, sizeof err, "arguments too long (pass long text on stdin or as a file)"); break; }
         free(res);
         if (!(res = cli_round(name, line, ln, in, nin, &rn, err, sizeof err))) break;
         const char *nl = memchr(res, '\n', rn);

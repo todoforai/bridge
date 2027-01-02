@@ -215,7 +215,7 @@ test-json: | build
 .PHONY: test-grant
 test-grant: | build
 	$(CC) -O0 -g -Wall -Wextra -iquote . -I$(CORE)/noise -o build/test-grant test/test_grant.c grant.c \
-	    ed25519/monocypher-ed25519.c $(CORE)/noise/vendor/monocypher.c policy.c json.c
+	    ed25519/monocypher-ed25519.c $(CORE)/noise/noise.c $(CORE)/noise/vendor/monocypher.c policy.c json.c
 	./build/test-grant
 
 # The gate in the daemon: refused frames answer in their caller's shape, a

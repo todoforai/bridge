@@ -34,6 +34,16 @@
 // again, any number of times: a watch repeats, and nothing is stored here.
 // v 2, because a bridge from before this takes any v 1 payload for a grant.
 //
+// The machine's own word: `tfa-wait --watch` typed in a shell here sets a check
+// for this very machine, so the tfa-wait shim signs it on the spot with the
+// machine's own key (check-key beside the per-user key file, made on first
+// use). That key answers for signed commands of this machine only, never for a
+// grant or a cert, and only while the per-user key file is the one in force:
+// under /etc the owner is IT, and a shell must not sign for itself. Who can run
+// a command here as the user could already leave one behind, so this hands out
+// nothing new; a jailed shell cannot read the key and its check goes to the
+// phone as before.
+//
 // What this buys: with no live grant a breached backend can do nothing here.
 // What it does not: while a grant is live the backend is trusted as before
 // (device policy still confines where). Keep grants short.
@@ -85,6 +95,14 @@ int bridge_grant_live(int64_t now_s);
 // May this whole `run` frame go ahead on its signed command alone? NULL = yes,
 // otherwise why not (static string; "" when it carries no "order").
 const char *bridge_order_check(const char *msg, size_t msg_len, const char *device_id, int64_t now_s);
+
+// Sign the check `cmd` (as tfa-wait --watch takes it) for this machine with the
+// machine's own key, 30 days. NULL = `out` holds the token; otherwise why not.
+#define ORDER_SELF_TTL_S   (30 * 24 * 3600)
+const char *bridge_check_sign(const char *cmd, const char *device_id, int64_t now_s, char *out, size_t cap);
+// The text a check runs as; the backend (signedCommands.ts wrapCheck) and the
+// phone build the same bytes. Length, or -1 when it does not fit.
+int bridge_check_wrap(const char *cmd, char *out, size_t cap);
 
 // Trust a key as `trust add -y` does and print the list. NULL = trusted.
 const char *bridge_grant_trust(const uint8_t pub[32], const char *kind, const char *label);
